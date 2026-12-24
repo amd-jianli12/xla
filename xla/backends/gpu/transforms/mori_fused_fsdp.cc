@@ -15,21 +15,28 @@ limitations under the License.
 
 #include "xla/backends/gpu/transforms/mori_fused_fsdp.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "xla/comparison_util.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
+#include "xla/hlo/analysis/while_loop_analysis.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -38,6 +45,9 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/collective_opt_utils.h"
+#include "xla/service/hlo_creation_utils.h"
+#include "xla/service/value_range.h"
+#include "xla/service/while_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
@@ -139,6 +149,209 @@ HloInstruction* DataGradient(HloInstruction* dy) {
   return nullptr;
 }
 
+// A computation's rewritten sites, in program order.
+struct Sites {
+  // (start, consumer) per gathered weight.
+  std::vector<std::pair<HloInstruction*, HloInstruction*>> gathers;
+  // (start, data gradient, done) per weight gradient.
+  std::vector<std::tuple<HloInstruction*, HloInstruction*, HloInstruction*>>
+      reduce_scatters;
+  // The gathered GEMMs' largest M (tokens per GPU), and whether any of them
+  // is a data gradient.
+  int64_t rows = 0;
+  bool data_gradients = false;
+  // The gathers' starts are for the next iteration (a rotated loop's body).
+  bool rotated = false;
+};
+
+// An element of a while body's parameter that the body passes through.
+bool IsInvariant(const HloComputation* body, int64_t index) {
+  const HloInstruction* out = body->root_instruction()->operand(index);
+  return out->opcode() == HloOpcode::kGetTupleElement &&
+         out->operand(0) == body->parameter_instruction(0) &&
+         out->tuple_index() == index;
+}
+
+bool IsShardOp(HloOpcode opcode) {
+  switch (opcode) {
+    case HloOpcode::kAdd:
+    case HloOpcode::kSubtract:
+    case HloOpcode::kMultiply:
+    case HloOpcode::kMaximum:
+    case HloOpcode::kMinimum:
+    case HloOpcode::kClamp:
+    case HloOpcode::kCompare:
+    case HloOpcode::kSelect:
+    case HloOpcode::kConvert:
+    case HloOpcode::kBroadcast:
+    case HloOpcode::kCopy:
+    case HloOpcode::kBitcast:
+    case HloOpcode::kReshape:
+    case HloOpcode::kSlice:
+    case HloOpcode::kDynamicSlice:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The operand a get-tuple-element reads through a tuple, or an optimization
+// barrier of one (the barrier passes it through unchanged); null otherwise.
+HloInstruction* ThroughTuple(HloInstruction* gte) {
+  HloInstruction* tuple = gte->mutable_operand(0);
+  if (tuple->opcode() == HloOpcode::kOptimizationBarrier) {
+    tuple = tuple->mutable_operand(0);
+  }
+  return tuple->opcode() == HloOpcode::kTuple
+             ? tuple->mutable_operand(gte->tuple_index())
+             : nullptr;
+}
+
+// Whether a gather's shard is computed from the elements of a while body's
+// parameter that `readable` accepts, by slicing, reshapes and scalar index
+// arithmetic only.
+bool CanCloneShard(HloInstruction* instr, const HloInstruction* param,
+                   absl::FunctionRef<bool(int64_t)> readable) {
+  if (instr->opcode() == HloOpcode::kGetTupleElement) {
+    if (instr->operand(0) == param) return readable(instr->tuple_index());
+    HloInstruction* through = ThroughTuple(instr);
+    return through != nullptr && CanCloneShard(through, param, readable);
+  }
+  if (instr->opcode() == HloOpcode::kConstant) return true;
+  if (!IsShardOp(instr->opcode())) return false;
+  for (HloInstruction* operand : instr->operands()) {
+    if (!CanCloneShard(operand, param, readable)) return false;
+  }
+  return true;
+}
+
+// Clones a shard CanCloneShard accepts into `into`, with element(i) in place of
+// the parameter's element i.
+HloInstruction* CloneShard(
+    HloInstruction* instr, const HloInstruction* param,
+    absl::FunctionRef<HloInstruction*(int64_t)> element, HloComputation* into,
+    absl::flat_hash_map<const HloInstruction*, HloInstruction*>& cloned) {
+  if (auto it = cloned.find(instr); it != cloned.end()) return it->second;
+  HloInstruction* out;
+  if (instr->opcode() == HloOpcode::kGetTupleElement) {
+    out = instr->operand(0) == param
+              ? element(instr->tuple_index())
+              : CloneShard(ThroughTuple(instr), param, element, into, cloned);
+  } else if (instr->opcode() == HloOpcode::kConstant) {
+    out = into->AddInstruction(instr->Clone());
+  } else {
+    std::vector<HloInstruction*> operands;
+    for (HloInstruction* operand : instr->operands()) {
+      operands.push_back(CloneShard(operand, param, element, into, cloned));
+    }
+    out = into->AddInstruction(
+        instr->CloneWithNewOperands(instr->shape(), operands));
+  }
+  cloned[instr] = out;
+  return out;
+}
+
+// Rotates a loop's gathers a layer ahead: the body's start for each site
+// gathers the next iteration's shard (skipped on the device in the last
+// iteration), its token reaching the next iteration's consumer through the loop
+// state, and the first iteration's starts run before the loop. The loop needs
+// a trivial range (step 1) and shards sliced from elements the body passes
+// through at the induction variable. Returns the new body, its sites updated,
+// or null (the loop untouched).
+absl::StatusOr<HloComputation*> RotateLoop(HloInstruction* loop, Sites& sites) {
+  HloComputation* body = loop->while_body();
+  HloInstruction* init = loop->mutable_operand(0);
+  const HloInstruction* param = body->parameter_instruction(0);
+  std::optional<int64_t> iv = GetLoopInductionVarTupleIdx(loop);
+  std::optional<Range> range = MatchTrivialLoopRange(loop);
+  if (!iv.has_value() || !range.has_value() || !range->IsBounded() ||
+      !range->IsStepKnown() || range->step()->GetSignedValue() != 1 ||
+      range->max()->GetSignedValue() < range->min().GetSignedValue() ||
+      init->opcode() != HloOpcode::kTuple ||
+      body->root_instruction()->opcode() != HloOpcode::kTuple) {
+    return nullptr;
+  }
+  auto readable = [&](int64_t i) { return i == *iv || IsInvariant(body, i); };
+  for (const auto& [start, consumer] : sites.gathers) {
+    if (!CanCloneShard(start->mutable_operand(0), param, readable)) {
+      return nullptr;
+    }
+  }
+  HloComputation* parent = loop->parent();
+  HloInstruction* first =
+      MakeScalarLike(init->mutable_operand(*iv), range->min().GetSignedValue());
+  std::vector<HloInstruction*> tokens;
+  for (const auto& [start, consumer] : sites.gathers) {
+    absl::flat_hash_map<const HloInstruction*, HloInstruction*> cloned;
+    HloInstruction* shard = CloneShard(
+        start->mutable_operand(0), param,
+        [&](int64_t i) { return i == *iv ? first : init->mutable_operand(i); },
+        parent, cloned);
+    tokens.push_back(parent->AddInstruction(
+        start->CloneWithNewOperands(start->shape(), {shard})));
+  }
+  ABSL_ASSIGN_OR_RETURN(WhileUtil::MakeInstructionsLiveInResult live,
+                        WhileUtil::MakeInstructionsLiveIn(loop, tokens));
+  HloComputation* new_body = live.new_while_instr->while_body();
+  HloInstruction* new_param = new_body->parameter_instruction(0);
+  HloInstruction* root = new_body->root_instruction();
+  auto mapped = [&](HloInstruction* old) {
+    return live.while_body_instruction_map.at(old);
+  };
+  ABSL_ASSIGN_OR_RETURN(HloInstruction * now,
+                        MakeGetTupleElementHlo(new_param, *iv));
+  ABSL_ASSIGN_OR_RETURN(
+      HloInstruction * next,
+      MakeBinaryHlo(HloOpcode::kAdd, now, MakeScalarLike(now, 1)));
+  ABSL_ASSIGN_OR_RETURN(
+      HloInstruction * more,
+      MakeCompareHlo(Comparison::Direction::kLe, next,
+                     MakeScalarLike(now, range->max()->GetSignedValue())));
+  ABSL_ASSIGN_OR_RETURN(HloInstruction * when,
+                        MakeReshapeHlo(ShapeUtil::MakeShape(S32, {1}),
+                                       MakeConvertToHlo(more, S32)));
+  std::vector<HloInstruction*> elements(
+      new_param->shape().tuple_shapes().size(), nullptr);
+  for (size_t s = 0; s < sites.gathers.size(); ++s) {
+    HloInstruction* start = mapped(sites.gathers[s].first);
+    HloInstruction* consumer = mapped(sites.gathers[s].second);
+    HloInstruction* token = live.while_body_live_in_values[s];
+    ABSL_RETURN_IF_ERROR(consumer->ReplaceOperandWith(0, token));
+    absl::flat_hash_map<const HloInstruction*, HloInstruction*> cloned;
+    HloInstruction* shard = CloneShard(
+        start->mutable_operand(0), new_param,
+        [&](int64_t i) {
+          if (i == *iv) return next;
+          if (elements[i] == nullptr) {
+            elements[i] = MakeGetTupleElementHlo(new_param, i).value();
+          }
+          return elements[i];
+        },
+        new_body, cloned);
+    std::string attrs = start->raw_backend_config_string();
+    attrs.insert(1, "when = 1 : i64, ");
+    HloInstruction* ahead =
+        FusedOp(new_body, start->shape(), {shard, when}, attrs);
+    ABSL_RETURN_IF_ERROR(root->ReplaceOperandWith(token->tuple_index(), ahead));
+    ABSL_RETURN_IF_ERROR(new_body->RemoveInstruction(start));
+    sites.gathers[s] = {ahead, consumer};
+  }
+  for (auto& [start, dgrad, done] : sites.reduce_scatters) {
+    start = mapped(start);
+    dgrad = mapped(dgrad);
+    done = mapped(done);
+  }
+  sites.rotated = true;
+  return new_body;
+}
+
+// u before v, unless v already reaches u.
+absl::Status Order(HloComputation* comp, HloInstruction* u, HloInstruction* v) {
+  std::unique_ptr<HloReachabilityMap> reach = HloReachabilityMap::Build(comp);
+  if (reach->IsReachable(v, u)) return absl::OkStatus();
+  return u->AddControlDependencyTo(v);
+}
+
 }  // namespace
 
 absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
@@ -149,10 +362,10 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
   int64_t slot = 0;
   int64_t at = options_.control_area;
   bool changed = false;
+  absl::flat_hash_map<HloComputation*, Sites> all_sites;
   for (HloComputation* comp :
        module->MakeNonfusionComputations(execution_threads)) {
-    // This computation's sites in program order: (start, consumer).
-    std::vector<std::pair<HloInstruction*, HloInstruction*>> sites;
+    Sites& sites = all_sites[comp];
     for (HloInstruction* dot : comp->MakeInstructionPostOrder()) {
       if (dot->opcode() != HloOpcode::kDot) continue;
       HloInstruction* gathered = dot->mutable_operand(1);
@@ -218,7 +431,9 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
       HloInstruction* out = comp->AddInstruction(
           HloInstruction::CreateReshape(dot->shape(), gemm));
       ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(dot, out));
-      sites.push_back({start, gemm});
+      sites.gathers.push_back({start, gemm});
+      sites.rows = std::max(sites.rows, m);
+      sites.data_gradients |= !forward;
       VLOG(1) << "mori-fused-fsdp: " << (forward ? "forward" : "data gradient")
               << " " << m << "x" << n << "x" << k << " in slot " << slot;
       ++slot;
@@ -226,8 +441,6 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
       changed = true;
     }
     // The weight gradients: GEMM + reduce-scatter in the GEMM core's order.
-    std::vector<std::tuple<HloInstruction*, HloInstruction*, HloInstruction*>>
-        reduce_scatters;
     for (HloInstruction* instr : comp->MakeInstructionPostOrder()) {
       HloInstruction* ds =
           MatchWeightGradient(instr, world, module->config().replica_count());
@@ -270,7 +483,7 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
           absl::StrFormat("{op = \"rs_done\", after = 0 : i64, %s}", region));
       ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(ds, done));
       if (HloInstruction* dgrad = DataGradient(dy)) {
-        reduce_scatters.push_back({start, dgrad, done});
+        sites.reduce_scatters.push_back({start, dgrad, done});
       }
       VLOG(1) << "mori-fused-fsdp: weight gradient " << m << "x" << n << "x"
               << k << " in slot " << slot;
@@ -278,34 +491,77 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
       at += bytes;
       changed = true;
     }
-    // Every start before the computation's first consumer, in the consumers'
-    // order: the copy engines move the gathers in the order they start (one
-    // queue), and each lands under the GEMMs before its own; left alone, the
-    // scheduler would put each start just before its consumer.
-    for (size_t i = 0; i < sites.size(); ++i) {
-      if (i > 0) {
-        ABSL_RETURN_IF_ERROR(
-            sites[i - 1].first->AddControlDependencyTo(sites[i].first));
+  }
+  // Loops whose bodies gather: each iteration starts the next one's gathers.
+  if (options_.rotate_loops != 0) {
+    std::vector<HloInstruction*> loops;
+    for (HloComputation* comp :
+         module->MakeNonfusionComputations(execution_threads)) {
+      for (HloInstruction* instr : comp->instructions()) {
+        if (instr->opcode() != HloOpcode::kWhile) continue;
+        auto it = all_sites.find(instr->while_body());
+        if (it == all_sites.end() || it->second.gathers.empty()) continue;
+        // A backward loop's first data gradient already runs behind its
+        // weight gradient: a layer ahead pays only where the GEMMs are shorter
+        // than the copies, below rotate_backward_below tokens.
+        const Sites& sites = it->second;
+        if (sites.data_gradients
+                ? (options_.rotate_loops & kRotateBackward) &&
+                      sites.rows < options_.rotate_backward_below
+                : (options_.rotate_loops & kRotateForward)) {
+          loops.push_back(instr);
+        }
       }
-      if (sites[i].first != sites[0].second &&
-          !sites[0].second->IsUserOf(sites[i].first)) {
-        ABSL_RETURN_IF_ERROR(
-            sites[i].first->AddControlDependencyTo(sites[0].second));
+    }
+    for (HloInstruction* loop : loops) {
+      HloComputation* body = loop->while_body();
+      Sites sites = all_sites[body];
+      ABSL_ASSIGN_OR_RETURN(HloComputation * rotated, RotateLoop(loop, sites));
+      if (rotated == nullptr) {
+        VLOG(1) << "mori-fused-fsdp: not rotating " << loop->ToShortString();
+        continue;
+      }
+      all_sites.erase(body);
+      all_sites[rotated] = std::move(sites);
+    }
+  }
+  for (auto& [comp, sites] : all_sites) {
+    auto& gathers = sites.gathers;
+    if (sites.rotated) {
+      // Each start (the next iteration's) once its consumer has read the
+      // region, and before the next site's consumer: the copy engines move the
+      // gathers in the consumers' order, a layer ahead.
+      for (size_t i = 0; i < gathers.size(); ++i) {
+        ABSL_RETURN_IF_ERROR(Order(comp, gathers[i].second, gathers[i].first));
+        if (i + 1 < gathers.size()) {
+          ABSL_RETURN_IF_ERROR(
+              Order(comp, gathers[i].first, gathers[i + 1].second));
+        }
+      }
+    } else {
+      // Every start before the computation's first consumer, in the
+      // consumers' order: the copy engines move the gathers in the order they
+      // start (one queue), and each lands under the GEMMs before its own; left
+      // alone, the scheduler would put each start just before its consumer.
+      for (size_t i = 0; i < gathers.size(); ++i) {
+        if (i > 0) {
+          ABSL_RETURN_IF_ERROR(
+              gathers[i - 1].first->AddControlDependencyTo(gathers[i].first));
+        }
+        if (gathers[i].first != gathers[0].second &&
+            !gathers[0].second->IsUserOf(gathers[i].first)) {
+          ABSL_RETURN_IF_ERROR(
+              gathers[i].first->AddControlDependencyTo(gathers[0].second));
+        }
       }
     }
     // Each weight gradient starts before the data gradient of its layer and
     // finishes after it: the copy engines move the bands while the data
     // gradient runs. Left alone, the scheduler puts each done right after its
     // start, and the done waits out the transfers.
-    for (auto [start, dgrad, done] : reduce_scatters) {
-      std::unique_ptr<HloReachabilityMap> reach =
-          HloReachabilityMap::Build(comp);
-      if (!reach->IsReachable(dgrad, start)) {
-        ABSL_RETURN_IF_ERROR(start->AddControlDependencyTo(dgrad));
-      }
-      if (!reach->IsReachable(done, dgrad)) {
-        ABSL_RETURN_IF_ERROR(dgrad->AddControlDependencyTo(done));
-      }
+    for (auto [start, dgrad, done] : sites.reduce_scatters) {
+      ABSL_RETURN_IF_ERROR(Order(comp, start, dgrad));
+      ABSL_RETURN_IF_ERROR(Order(comp, dgrad, done));
     }
   }
   return changed;

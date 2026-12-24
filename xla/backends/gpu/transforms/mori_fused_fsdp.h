@@ -43,10 +43,19 @@ namespace gpu {
 // or past the workspace stay as they are.
 class MoriFusedFsdp : public HloModulePass {
  public:
+  static constexpr int kRotateForward = 1;   // loops of forward GEMMs
+  static constexpr int kRotateBackward = 2;  // loops of data gradients
+
   struct Options {
     int64_t workspace_bytes;  // the workspace mori.jax.cco.init allocates
     int64_t control_area;     // its control slots and queue state, from 0
     int64_t max_slots;        // control slots
+    // The loops whose gathers start a layer ahead (bits): kRotateForward,
+    // kRotateBackward.
+    int rotate_loops = kRotateForward | kRotateBackward;
+    // Backward loops rotate only below this many tokens per GPU (the gathered
+    // GEMMs' M).
+    int64_t rotate_backward_below = 4096;
   };
 
   explicit MoriFusedFsdp(Options options) : options_(options) {}

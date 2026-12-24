@@ -2009,7 +2009,12 @@ absl::Status GpuCompiler::OptimizeHloModule(
     MoriFusedFsdp::Options options{
         /*workspace_bytes=*/env_int("MORI_FUSED_WORKSPACE_MIB", 2048) << 20,
         /*control_area=*/env_int("MORI_FUSED_CONTROL_AREA", 331776),
-        /*max_slots=*/16};
+        /*max_slots=*/16,
+        /*rotate_loops=*/static_cast<int>(env_int(
+            "MORI_FUSED_ROTATE", MoriFusedFsdp::kRotateForward |
+                                     MoriFusedFsdp::kRotateBackward)),
+        /*rotate_backward_below=*/
+        env_int("MORI_FUSED_ROTATE_BACKWARD_BELOW", 4096)};
     HloPassPipeline pipeline("mori-fused-fsdp", compilation_stats);
     pipeline.AddPass<MoriFusedFsdp>(options);
     pipeline.AddPass<HloDCE>();

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -44,13 +45,16 @@ namespace {
 namespace m = ::xla::match;
 using ::testing::Contains;
 using ::testing::HasSubstr;
+using ::testing::Not;
 
 constexpr int64_t kControlArea = 331776;
 
 class MoriFusedFsdpTest : public HloHardwareIndependentTestBase {
  protected:
-  absl::StatusOr<std::unique_ptr<VerifiedHloModule>> Run(absl::string_view hlo,
-                                                         bool expect_change) {
+  absl::StatusOr<std::unique_ptr<VerifiedHloModule>> Run(
+      absl::string_view hlo, bool expect_change,
+      int rotate_loops = MoriFusedFsdp::kRotateForward |
+                         MoriFusedFsdp::kRotateBackward) {
     HloModuleConfig config = GetModuleConfigForTest(/*replica_count=*/1,
                                                     /*num_partitions=*/8);
     config.set_use_spmd_partitioning(true);
@@ -58,7 +62,7 @@ class MoriFusedFsdpTest : public HloHardwareIndependentTestBase {
                           ParseAndReturnVerifiedModule(hlo, config));
     MoriFusedFsdp::Options options{/*workspace_bytes=*/int64_t{1} << 30,
                                    /*control_area=*/kControlArea,
-                                   /*max_slots=*/16};
+                                   /*max_slots=*/16, rotate_loops};
     ABSL_ASSIGN_OR_RETURN(bool changed,
                           RunHloPass(MoriFusedFsdp(options), module.get()));
     EXPECT_EQ(changed, expect_change);
@@ -242,6 +246,141 @@ ENTRY %main {
   // The bands move while the data gradient runs.
   EXPECT_THAT(dgrad[0]->control_predecessors(), Contains(start[0]));
   EXPECT_THAT(done[0]->control_predecessors(), Contains(dgrad[0]));
+}
+
+constexpr absl::string_view kLoop = R"(
+HloModule loop
+
+%cond {
+  %p = (s32[], bf16[$M,1024], bf16[4,128,1024], bf16[4,128,1024]) parameter(0)
+  %i = s32[] get-tuple-element(%p), index=0
+  %n = s32[] constant(4)
+  ROOT %lt = pred[] compare(%i, %n), direction=LT
+}
+
+%body {
+  %p = (s32[], bf16[$M,1024], bf16[4,128,1024], bf16[4,128,1024]) parameter(0)
+  %i = s32[] get-tuple-element(%p), index=0
+  %x = bf16[$M,1024] get-tuple-element(%p), index=1
+  %wa = bf16[4,128,1024] get-tuple-element(%p), index=2
+  %wb = bf16[4,128,1024] get-tuple-element(%p), index=3
+  %zero = s32[] constant(0)
+  %a_slice = bf16[1,128,1024] dynamic-slice(%wa, %i, %zero, %zero),
+    dynamic_slice_sizes={1,128,1024}
+  %a_shard = bf16[128,1024] reshape(%a_slice)
+  %a = bf16[1024,1024] all-gather(%a_shard), channel_id=1,
+    replica_groups=[1,8]<=[8], dimensions={0}, use_global_device_ids=true
+  %y = bf16[$M,1024] dot(%x, %a), lhs_contracting_dims={1},
+    rhs_contracting_dims={$C}
+  %b_slice = bf16[1,128,1024] dynamic-slice(%wb, %i, %zero, %zero),
+    dynamic_slice_sizes={1,128,1024}
+  %b_shard = bf16[128,1024] reshape(%b_slice)
+  %b = bf16[1024,1024] all-gather(%b_shard), channel_id=2,
+    replica_groups=[1,8]<=[8], dimensions={0}, use_global_device_ids=true
+  %z = bf16[$M,1024] dot(%y, %b), lhs_contracting_dims={1},
+    rhs_contracting_dims={$C}
+  %one = s32[] constant(1)
+  %next = s32[] add(%i, %one)
+  ROOT %out = (s32[], bf16[$M,1024], bf16[4,128,1024], bf16[4,128,1024])
+    tuple(%next, %z, %wa, %wb)
+}
+
+ENTRY %main {
+  %x = bf16[$M,1024] parameter(0)
+  %wa = bf16[4,128,1024] parameter(1)
+  %wb = bf16[4,128,1024] parameter(2)
+  %zero = s32[] constant(0)
+  %init = (s32[], bf16[$M,1024], bf16[4,128,1024], bf16[4,128,1024])
+    tuple(%zero, %x, %wa, %wb)
+  %loop = (s32[], bf16[$M,1024], bf16[4,128,1024], bf16[4,128,1024])
+    while(%init), condition=%cond, body=%body
+  ROOT %z = bf16[$M,1024] get-tuple-element(%loop), index=1
+}
+)";
+
+// The loop of a forward (C = 0) or data gradient (C = 1) over M rows.
+std::string LoopHlo(int64_t m, int contracting) {
+  return absl::StrReplaceAll(
+      kLoop, {{"$M", absl::StrCat(m)}, {"$C", absl::StrCat(contracting)}});
+}
+
+// The entry computation's loop.
+const HloInstruction* Loop(const HloModule& module) {
+  for (const HloInstruction* instr :
+       module.entry_computation()->instructions()) {
+    if (instr->opcode() == HloOpcode::kWhile) return instr;
+  }
+  return nullptr;
+}
+
+TEST_F(MoriFusedFsdpTest, RotatesLoop) {
+  ASSERT_OK_AND_ASSIGN(auto module, Run(LoopHlo(2048, 0), true));
+  const HloInstruction* loop = Loop(*module);
+  ASSERT_NE(loop, nullptr);
+  // A token per site joins the loop state, from a start before the loop on
+  // the first iteration's shard.
+  ASSERT_EQ(loop->shape().tuple_shapes().size(), 6);
+  for (int s = 0; s < 2; ++s) {
+    const HloInstruction* first = loop->operand(0)->operand(4 + s);
+    EXPECT_THAT(first->raw_backend_config_string(),
+                HasSubstr("op = \"gather_start\""));
+    EXPECT_THAT(first->raw_backend_config_string(), Not(HasSubstr("when")));
+    EXPECT_THAT(first, GmockMatch(m::CustomCall(m::Reshape(m::DynamicSlice(
+                           m::Parameter(1 + s), m::ConstantScalar(0),
+                           m::ConstantScalar(0), m::ConstantScalar(0))))));
+  }
+  const HloComputation* body = loop->while_body();
+  const HloInstruction* param = body->parameter_instruction(0);
+  std::vector<HloInstruction*> starts = FusedOps(body, "gather_start");
+  std::vector<HloInstruction*> gemms = FusedOps(body, "matmul_gathered");
+  ASSERT_EQ(starts.size(), 2);
+  ASSERT_EQ(gemms.size(), 2);
+  for (int s = 0; s < 2; ++s) {
+    // Each consumer takes its token from the loop state, and its site's start
+    // gathers the next iteration's shard, skipped after the last.
+    EXPECT_THAT(gemms[s]->operand(0),
+                GmockMatch(m::GetTupleElement(m::Op().Is(param), 4 + s)));
+    EXPECT_THAT(starts[s]->raw_backend_config_string(),
+                HasSubstr("when = 1 : i64"));
+    EXPECT_THAT(starts[s],
+                GmockMatch(m::CustomCall(
+                    m::Reshape(m::DynamicSlice(
+                        m::GetTupleElement(m::Op().Is(param), 2 + s),
+                        m::Add(m::GetTupleElement(m::Op().Is(param), 0),
+                               m::ConstantScalar(1)),
+                        m::Op(), m::Op())),
+                    m::Reshape(m::Convert(m::Compare())))));
+    EXPECT_EQ(body->root_instruction()->operand(4 + s), starts[s]);
+    // Once its consumer has read the region.
+    EXPECT_THAT(starts[s]->control_predecessors(), Contains(gemms[s]));
+  }
+  // And before the next site's consumer.
+  EXPECT_THAT(gemms[1]->control_predecessors(), Contains(starts[0]));
+}
+
+TEST_F(MoriFusedFsdpTest, LoopNotRotated) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       Run(LoopHlo(2048, 0), true, /*rotate_loops=*/0));
+  const HloInstruction* loop = Loop(*module);
+  ASSERT_NE(loop, nullptr);
+  EXPECT_EQ(loop->shape().tuple_shapes().size(), 4);
+  std::vector<HloInstruction*> starts =
+      FusedOps(loop->while_body(), "gather_start");
+  ASSERT_EQ(starts.size(), 2);
+  for (const HloInstruction* start : starts) {
+    EXPECT_EQ(start->operand_count(), 1);
+  }
+}
+
+TEST_F(MoriFusedFsdpTest, BackwardLoopRotatesBelowThreshold) {
+  // A loop of data gradients rotates below 4,096 tokens per GPU only.
+  for (int64_t m : {2048, 4096}) {
+    ASSERT_OK_AND_ASSIGN(auto module, Run(LoopHlo(m, 1), true));
+    const HloInstruction* loop = Loop(*module);
+    ASSERT_NE(loop, nullptr);
+    EXPECT_EQ(loop->shape().tuple_shapes().size(), m < 4096 ? 6 : 4) << m;
+    EXPECT_EQ(FusedOps(loop->while_body(), "matmul_gathered_t").size(), 2);
+  }
 }
 
 }  // namespace
