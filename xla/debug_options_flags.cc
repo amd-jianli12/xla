@@ -443,6 +443,10 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_enable_while_loop_double_buffering(false);
   opts.set_xla_gpu_enable_while_loop_unrolling(
       DebugOptions::WHILE_LOOP_UNROLLING_AUTO_UNROLL);
+  opts.set_xla_gpu_experimental_mori_fused_fsdp(false);
+  opts.set_xla_gpu_experimental_mori_fused_workspace_bytes(int64_t{2} << 30);
+  opts.set_xla_gpu_experimental_mori_fused_rotate_forward_loops(true);
+  opts.set_xla_gpu_experimental_mori_fused_rotate_backward_below_tokens(4096);
   opts.set_xla_gpu_filter_kernels_spilling_registers_on_autotuning(true);
   opts.set_xla_gpu_fail_ptx_compilation_on_register_spilling(false);
   opts.set_xla_gpu_llvm_verification_level(0);
@@ -4103,6 +4107,35 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
       debug_options->xla_gpu_experimental_enable_horizontal_fusion(),
       "Enable experimental thread-block specialized horizontal fusion of "
       "independent small-grid GPU kernels."));
+  flag_list->push_back(tsl::Flag(
+      "xla_gpu_experimental_mori_fused_fsdp",
+      bool_setter_for(&DebugOptions::set_xla_gpu_experimental_mori_fused_fsdp),
+      debug_options->xla_gpu_experimental_mori_fused_fsdp(),
+      "Rewrite FSDP's gathered-weight GEMMs and weight gradients into MORI's "
+      "fused GEMM + communication operators (mori_fused_op custom calls, "
+      "which MORI registers)."));
+  flag_list->push_back(tsl::Flag(
+      "xla_gpu_experimental_mori_fused_workspace_bytes",
+      int64_setter_for(
+          &DebugOptions::set_xla_gpu_experimental_mori_fused_workspace_bytes),
+      debug_options->xla_gpu_experimental_mori_fused_workspace_bytes(),
+      "Bytes of MORI's workspace for the fused operators' data."));
+  flag_list->push_back(tsl::Flag(
+      "xla_gpu_experimental_mori_fused_rotate_forward_loops",
+      bool_setter_for(
+          &DebugOptions::
+              set_xla_gpu_experimental_mori_fused_rotate_forward_loops),
+      debug_options->xla_gpu_experimental_mori_fused_rotate_forward_loops(),
+      "Start a forward loop's MORI gathers a layer ahead."));
+  flag_list->push_back(tsl::Flag(
+      "xla_gpu_experimental_mori_fused_rotate_backward_below_tokens",
+      int64_setter_for(
+          &DebugOptions::
+              set_xla_gpu_experimental_mori_fused_rotate_backward_below_tokens),
+      debug_options
+          ->xla_gpu_experimental_mori_fused_rotate_backward_below_tokens(),
+      "Start a backward loop's MORI gathers a layer ahead below this many "
+      "tokens per GPU (0: never)."));
 }  // NOLINT(readability/fn_size)
 
 // Allocates flag_values and flag_objects; this function must not be called more

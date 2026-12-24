@@ -47,22 +47,17 @@ using ::testing::Contains;
 using ::testing::HasSubstr;
 using ::testing::Not;
 
-constexpr int64_t kControlArea = 331776;
-
 class MoriFusedFsdpTest : public HloHardwareIndependentTestBase {
  protected:
   absl::StatusOr<std::unique_ptr<VerifiedHloModule>> Run(
-      absl::string_view hlo, bool expect_change,
-      int rotate_loops = MoriFusedFsdp::kRotateForward |
-                         MoriFusedFsdp::kRotateBackward) {
+      absl::string_view hlo, bool expect_change, bool rotate_forward = true) {
     HloModuleConfig config = GetModuleConfigForTest(/*replica_count=*/1,
                                                     /*num_partitions=*/8);
     config.set_use_spmd_partitioning(true);
     ABSL_ASSIGN_OR_RETURN(auto module,
                           ParseAndReturnVerifiedModule(hlo, config));
     MoriFusedFsdp::Options options{/*workspace_bytes=*/int64_t{1} << 30,
-                                   /*control_area=*/kControlArea,
-                                   /*max_slots=*/16, rotate_loops};
+                                   /*max_slots=*/16, rotate_forward};
     ABSL_ASSIGN_OR_RETURN(bool changed,
                           RunHloPass(MoriFusedFsdp(options), module.get()));
     EXPECT_EQ(changed, expect_change);
@@ -130,14 +125,14 @@ ENTRY %main {
   EXPECT_THAT(dgrad[0], GmockMatch(m::CustomCall(
                             m::CustomCall(m::Parameter(3)).Is(starts[1]),
                             m::Reshape(m::Parameter(1)))));
-  // A region per site, back to back past the control area.
+  // A region per site, back to back from the start of MORI's data area, and
+  // the workspace for MORI to set up.
   EXPECT_THAT(forward[0]->raw_backend_config_string(),
-              HasSubstr(absl::StrCat(
-                  "slot = 0 : i64, data_base = ", kControlArea, " : i64")));
-  EXPECT_THAT(
-      dgrad[0]->raw_backend_config_string(),
-      HasSubstr(absl::StrCat("slot = 1 : i64, data_base = ",
-                             kControlArea + 1024 * 1024 * 2, " : i64")));
+              HasSubstr("slot = 0 : i64, data_offset = 0 : i64, workspace = "
+                        "1073741824 : i64"));
+  EXPECT_THAT(dgrad[0]->raw_backend_config_string(),
+              HasSubstr(absl::StrCat("slot = 1 : i64, data_offset = ",
+                                     1024 * 1024 * 2, " : i64")));
   // Both starts before the first consumer, in the consumers' order.
   EXPECT_THAT(starts[1]->control_predecessors(), Contains(starts[0]));
   EXPECT_THAT(forward[0]->control_predecessors(), Contains(starts[1]));
@@ -187,8 +182,7 @@ TEST_F(MoriFusedFsdpTest, WeightGradient) {
   // The GEMM's output, then a band from every rank.
   EXPECT_THAT(
       start->raw_backend_config_string(),
-      HasSubstr(absl::StrCat("region_end = ", kControlArea + 2 * 1024 * 512 * 2,
-                             " : i64")));
+      HasSubstr(absl::StrCat("region_bytes = ", 2 * 1024 * 512 * 2, " : i64")));
   EXPECT_TRUE(ShapeUtil::Equal(start->operand(0)->shape(),
                                ShapeUtil::MakeShape(BF16, {2048, 1024})));
 }
@@ -406,7 +400,7 @@ TEST_F(MoriFusedFsdpTest, RotatesLoop) {
 
 TEST_F(MoriFusedFsdpTest, LoopNotRotated) {
   ASSERT_OK_AND_ASSIGN(auto module,
-                       Run(LoopHlo(2048, 0), true, /*rotate_loops=*/0));
+                       Run(LoopHlo(2048, 0), true, /*rotate_forward=*/false));
   const HloInstruction* loop = Loop(*module);
   ASSERT_NE(loop, nullptr);
   EXPECT_EQ(loop->shape().tuple_shapes().size(), 4);

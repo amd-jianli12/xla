@@ -19,7 +19,6 @@ limitations under the License.
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -38,7 +37,6 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
-#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -1567,10 +1565,10 @@ void AddDoubleBufferingPasses(const HloModule& module,
   // MORI's fused FSDP operators give each call site a region of the workspace;
   // a loop body unrolled after the rewrite would have two copies of a site in
   // flight on one region.
-  if (const char* mori = std::getenv("XLA_MORI_FUSED_FSDP");
-      unroll_strategy.has_value() && mori != nullptr &&
-      absl::string_view(mori) == "1") {
-    LOG(WARNING) << "XLA_MORI_FUSED_FSDP=1: while-loop unrolling is off";
+  if (unroll_strategy.has_value() &&
+      opts.xla_gpu_experimental_mori_fused_fsdp()) {
+    LOG(WARNING) << "xla_gpu_experimental_mori_fused_fsdp: while-loop "
+                    "unrolling is off";
     unroll_strategy = std::nullopt;
   }
   if (unroll_strategy.has_value()) {
@@ -1996,25 +1994,20 @@ absl::Status GpuCompiler::OptimizeHloModule(
   // callbacks at this point.
   DumpHloModuleIfEnabled(*hlo_module, "after_spmd_partitioner");
 
-  // MORI's fused FSDP operators (prototype, behind XLA_MORI_FUSED_FSDP=1): the
-  // all-gather -> dot pairs SPMD partitioning leaves, before the collective
-  // passes combine the all-gathers and the dots become library calls.
-  if (const char* mori = std::getenv("XLA_MORI_FUSED_FSDP");
-      mori != nullptr && absl::string_view(mori) == "1") {
-    auto env_int = [](const char* name, int64_t fallback) {
-      const char* v = std::getenv(name);
-      int64_t out;
-      return v != nullptr && absl::SimpleAtoi(v, &out) ? out : fallback;
-    };
+  // MORI's fused FSDP operators: the all-gather -> dot pairs and weight
+  // gradients SPMD partitioning leaves, before the collective passes combine
+  // them and the dots become library calls.
+  if (const DebugOptions& debug_options = hlo_module->config().debug_options();
+      debug_options.xla_gpu_experimental_mori_fused_fsdp()) {
     MoriFusedFsdp::Options options{
-        /*workspace_bytes=*/env_int("MORI_FUSED_WORKSPACE_MIB", 2048) << 20,
-        /*control_area=*/env_int("MORI_FUSED_CONTROL_AREA", 331776),
+        /*workspace_bytes=*/
+        debug_options.xla_gpu_experimental_mori_fused_workspace_bytes(),
         /*max_slots=*/16,
-        /*rotate_loops=*/static_cast<int>(env_int(
-            "MORI_FUSED_ROTATE", MoriFusedFsdp::kRotateForward |
-                                     MoriFusedFsdp::kRotateBackward)),
+        /*rotate_forward=*/
+        debug_options.xla_gpu_experimental_mori_fused_rotate_forward_loops(),
         /*rotate_backward_below=*/
-        env_int("MORI_FUSED_ROTATE_BACKWARD_BELOW", 4096)};
+        debug_options
+            .xla_gpu_experimental_mori_fused_rotate_backward_below_tokens()};
     HloPassPipeline pipeline("mori-fused-fsdp", compilation_stats);
     pipeline.AddPass<MoriFusedFsdp>(options);
     pipeline.AddPass<HloDCE>();

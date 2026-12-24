@@ -1997,7 +1997,24 @@ message DebugOptions {
   // independent small-grid GPU kernels.
   optional bool xla_gpu_experimental_enable_horizontal_fusion = 565;
 
-  // Next id: 566
+  // If true, rewrites FSDP's gathered-weight GEMMs and weight gradients into
+  // MORI's fused GEMM + communication operators (mori_fused_op custom calls,
+  // which MORI registers).
+  optional bool xla_gpu_experimental_mori_fused_fsdp = 566;
+
+  // Bytes of MORI's workspace for the fused operators' data (their control
+  // state comes on top).
+  optional int64 xla_gpu_experimental_mori_fused_workspace_bytes = 567;
+
+  // If true, a forward loop's gathers start a layer ahead.
+  optional bool xla_gpu_experimental_mori_fused_rotate_forward_loops = 568;
+
+  // A backward loop's gathers start a layer ahead below this many tokens per
+  // GPU (0: never).
+  optional int64 xla_gpu_experimental_mori_fused_rotate_backward_below_tokens =
+      569;
+
+  // Next id: 570
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

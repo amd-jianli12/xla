@@ -360,7 +360,7 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
   const int64_t world = module->config().num_partitions();
   if (world < 2) return false;
   int64_t slot = 0;
-  int64_t at = options_.control_area;
+  int64_t at = 0;
   bool changed = false;
   absl::flat_hash_map<HloComputation*, Sites> all_sites;
   for (HloComputation* comp :
@@ -411,9 +411,9 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
         continue;
       }
       const std::string region = absl::StrFormat(
-          "world = %d : i64, slot = %d : i64, data_base = %d : i64, "
-          "queue = 1 : i64, chunks = 1 : i64",
-          world, slot, at);
+          "world = %d : i64, slot = %d : i64, data_offset = %d : i64, "
+          "workspace = %d : i64, queue = 1 : i64, chunks = 1 : i64",
+          world, slot, at, options_.workspace_bytes);
       HloInstruction* start = FusedOp(
           comp, ShapeUtil::MakeShape(S32, {1}), {ag->mutable_operand(0)},
           absl::StrFormat(
@@ -467,8 +467,8 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
       }
       const std::string region = absl::StrFormat(
           "m = %d : i64, n = %d : i64, world = %d : i64, slot = %d : i64, "
-          "data_base = %d : i64",
-          m, n, world, slot, at);
+          "data_offset = %d : i64, workspace = %d : i64",
+          m, n, world, slot, at, options_.workspace_bytes);
       HloInstruction* h2d = comp->AddInstruction(
           HloInstruction::CreateReshape(ShapeUtil::MakeShape(BF16, {k, m}), h));
       HloInstruction* dy2d = comp->AddInstruction(HloInstruction::CreateReshape(
@@ -476,8 +476,8 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
       HloInstruction* start = FusedOp(
           comp, ShapeUtil::MakeShape(S32, {1}), {h2d, dy2d},
           absl::StrFormat("{op = \"rs_start\", k = %d : i64, walk = 0 : i64, "
-                          "region_end = %d : i64, %s}",
-                          k, at + bytes, region));
+                          "region_bytes = %d : i64, %s}",
+                          k, bytes, region));
       HloInstruction* done = FusedOp(
           comp, ds->shape(), {start},
           absl::StrFormat("{op = \"rs_done\", after = 0 : i64, %s}", region));
@@ -493,7 +493,7 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
     }
   }
   // Loops whose bodies gather: each iteration starts the next one's gathers.
-  if (options_.rotate_loops != 0) {
+  if (options_.rotate_forward || options_.rotate_backward_below > 0) {
     std::vector<HloInstruction*> loops;
     for (HloComputation* comp :
          module->MakeNonfusionComputations(execution_threads)) {
@@ -505,10 +505,8 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
         // weight gradient: a layer ahead pays only where the GEMMs are shorter
         // than the copies, below rotate_backward_below tokens.
         const Sites& sites = it->second;
-        if (sites.data_gradients
-                ? (options_.rotate_loops & kRotateBackward) &&
-                      sites.rows < options_.rotate_backward_below
-                : (options_.rotate_loops & kRotateForward)) {
+        if (sites.data_gradients ? sites.rows < options_.rotate_backward_below
+                                 : options_.rotate_forward) {
           loops.push_back(instr);
         }
       }
