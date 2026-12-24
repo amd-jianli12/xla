@@ -117,9 +117,11 @@ HloInstruction* MatchWeightGradient(HloInstruction* instr, int64_t world,
   return spec->dynamic_slice;
 }
 
-// The data gradient of the linear layer whose output gradient is dy: a GEMM on
-// dy through reshapes, bitcasts and copies, once the weight gradient's dot is
-// gone.
+// The data gradient of the linear layer whose output gradient is dy, when it
+// runs on MORI: a matmul_gathered_t on dy through reshapes, bitcasts and
+// copies, once the weight gradient's dot is gone. The pass orders only its own
+// calls: XLA's later passes rewrite a dot, and the instruction that replaces it
+// inherits its control edges, which then keep it from being removed.
 HloInstruction* DataGradient(HloInstruction* dy) {
   std::vector<HloInstruction*> work = {dy};
   while (!work.empty()) {
@@ -132,8 +134,6 @@ HloInstruction* DataGradient(HloInstruction* dy) {
         case HloOpcode::kCopy:
           work.push_back(u);
           break;
-        case HloOpcode::kDot:
-          return u;
         case HloOpcode::kCustomCall:
           if (u->custom_call_target() == kTarget &&
               absl::StrContains(u->raw_backend_config_string(),

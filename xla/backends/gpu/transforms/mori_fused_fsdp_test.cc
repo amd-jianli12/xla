@@ -248,6 +248,52 @@ ENTRY %main {
   EXPECT_THAT(done[0]->control_predecessors(), Contains(dgrad[0]));
 }
 
+TEST_F(MoriFusedFsdpTest, WeightGradientBesideAnUnfusedDataGradient) {
+  // The data gradient stays on XLA (its weight is not gathered): the weight
+  // gradient is rewritten, and XLA's dot gets no control edges.
+  constexpr absl::string_view kHlo = R"(
+HloModule linear_backward
+
+%sum {
+  %a = bf16[] parameter(0)
+  %b = bf16[] parameter(1)
+  ROOT %add = bf16[] add(%a, %b)
+}
+
+ENTRY %main {
+  %h = bf16[2048,1024] parameter(0)
+  %dy = bf16[2048,1024] parameter(1)
+  %w = bf16[1024,1024] parameter(2)
+  %dh = bf16[2048,1024] dot(%dy, %w), lhs_contracting_dims={1},
+    rhs_contracting_dims={1}
+  %dw = bf16[1024,1024] dot(%h, %dy), lhs_contracting_dims={0},
+    rhs_contracting_dims={0}
+  %sum_dw = bf16[1024,1024] all-reduce(%dw), channel_id=1,
+    replica_groups=[1,8]<=[8], use_global_device_ids=true, to_apply=%sum
+  %table = s32[8] constant({0,1,2,3,4,5,6,7})
+  %pid = u32[] partition-id()
+  %id = s32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+  %rank = s32[] reshape(%id)
+  %rows = s32[] constant(128)
+  %offset = s32[] multiply(%rank, %rows)
+  %zero = s32[] constant(0)
+  %band = bf16[128,1024] dynamic-slice(%sum_dw, %offset, %zero),
+    dynamic_slice_sizes={128,1024}
+  ROOT %out = (bf16[2048,1024], bf16[128,1024]) tuple(%dh, %band)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, Run(kHlo, true));
+  const HloComputation* entry = module->entry_computation();
+  ASSERT_EQ(FusedOps(entry, "rs_start").size(), 1);
+  ASSERT_EQ(FusedOps(entry, "rs_done").size(), 1);
+  for (const HloInstruction* instr : entry->instructions()) {
+    if (instr->opcode() == HloOpcode::kDot) {
+      EXPECT_TRUE(instr->control_predecessors().empty());
+      EXPECT_TRUE(instr->control_successors().empty());
+    }
+  }
+}
+
 constexpr absl::string_view kLoop = R"(
 HloModule loop
 
