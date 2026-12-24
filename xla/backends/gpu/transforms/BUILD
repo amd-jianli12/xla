@@ -3237,6 +3237,45 @@ cc_library(
 )
 
 cc_library(
+    name = "mori_fused_fsdp",
+    srcs = ["mori_fused_fsdp.cc"],
+    hdrs = ["mori_fused_fsdp.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "mori_fused_fsdp_test",
+    srcs = ["mori_fused_fsdp_test.cc"],
+    deps = [
+        ":mori_fused_fsdp",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:pattern_matcher_gmock",
+        "//xla/service:hlo_module_config",
+        "//xla/service:pattern_matcher",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "composite_rewriter",
     srcs = ["composite_rewriter.cc"],
     hdrs = ["composite_rewriter.h"],

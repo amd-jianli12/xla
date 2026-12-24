@@ -19,6 +19,7 @@ limitations under the License.
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -37,6 +38,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -134,6 +136,7 @@ limitations under the License.
 #include "xla/backends/gpu/transforms/hoist_fused_bitcasts.h"
 #include "xla/backends/gpu/transforms/horizontal_fusion.h"
 #include "xla/backends/gpu/transforms/layout_assignment.h"
+#include "xla/backends/gpu/transforms/mori_fused_fsdp.h"
 #include "xla/backends/gpu/transforms/move_copy_to_users.h"
 #include "xla/backends/gpu/transforms/pdl_launch_annotation.h"
 #include "xla/backends/gpu/transforms/ragged_all_to_all_canonicalizer.h"
@@ -1561,6 +1564,15 @@ void AddDoubleBufferingPasses(const HloModule& module,
       !opts.xla_gpu_enable_while_loop_double_buffering()) {
     unroll_strategy = DoubleBufferLoopUnrolling::UnrollStrategy::kManual;
   }
+  // MORI's fused FSDP operators give each call site a region of the workspace;
+  // a loop body unrolled after the rewrite would have two copies of a site in
+  // flight on one region.
+  if (const char* mori = std::getenv("XLA_MORI_FUSED_FSDP");
+      unroll_strategy.has_value() && mori != nullptr &&
+      absl::string_view(mori) == "1") {
+    LOG(WARNING) << "XLA_MORI_FUSED_FSDP=1: while-loop unrolling is off";
+    unroll_strategy = std::nullopt;
+  }
   if (unroll_strategy.has_value()) {
     pipeline.AddPass<WhileLoopSimplifier>();
     pipeline.AddPass<DoubleBufferLoopUnrolling>(*unroll_strategy);
@@ -1983,6 +1995,27 @@ absl::Status GpuCompiler::OptimizeHloModule(
   // Dump the HLO module after SPMD partitioning. There should be no more Python
   // callbacks at this point.
   DumpHloModuleIfEnabled(*hlo_module, "after_spmd_partitioner");
+
+  // MORI's fused FSDP operators (prototype, behind XLA_MORI_FUSED_FSDP=1): the
+  // all-gather -> dot pairs SPMD partitioning leaves, before the collective
+  // passes combine the all-gathers and the dots become library calls.
+  if (const char* mori = std::getenv("XLA_MORI_FUSED_FSDP");
+      mori != nullptr && absl::string_view(mori) == "1") {
+    auto env_int = [](const char* name, int64_t fallback) {
+      const char* v = std::getenv(name);
+      int64_t out;
+      return v != nullptr && absl::SimpleAtoi(v, &out) ? out : fallback;
+    };
+    MoriFusedFsdp::Options options{
+        /*workspace_bytes=*/env_int("MORI_FUSED_WORKSPACE_MIB", 2048) << 20,
+        /*control_area=*/env_int("MORI_FUSED_CONTROL_AREA", 331776),
+        /*max_slots=*/16};
+    HloPassPipeline pipeline("mori-fused-fsdp", compilation_stats);
+    pipeline.AddPass<MoriFusedFsdp>(options);
+    pipeline.AddPass<HloDCE>();
+    ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
+    DumpHloModuleIfEnabled(*hlo_module, "after_mori_fused_fsdp");
+  }
 
   ABSL_RETURN_IF_ERROR(RunOptimizationPasses(
       hlo_module, gpu_topology.gpu_target_config(),
