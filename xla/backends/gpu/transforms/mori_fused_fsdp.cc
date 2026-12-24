@@ -16,7 +16,9 @@ limitations under the License.
 #include "xla/backends/gpu/transforms/mori_fused_fsdp.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -24,14 +26,18 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/service/collective_ops_utils.h"
+#include "xla/service/collective_opt_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
@@ -58,6 +64,79 @@ HloInstruction* FusedOp(HloComputation* comp, const Shape& shape,
       CustomCallApiVersion::API_VERSION_TYPED_FFI));
   call->set_raw_backend_config_string(attrs);
   return call;
+}
+
+int64_t AlignUp(int64_t x) { return (x + 4095) / 4096 * 4096; }
+
+// The weight gradient: a dot that contracts every dimension but the last of
+// both operands (h [.., M], dy [.., N] -> dW [M, N], BF16), all-reduced with
+// add over every partition, and this rank's rows of the sum: the reduce-scatter
+// ReduceScatterCreator would make of it. Returns its dynamic slice, or null.
+HloInstruction* MatchWeightGradient(HloInstruction* instr, int64_t world,
+                                    int64_t replicas) {
+  if (instr->opcode() != HloOpcode::kAllReduce) return nullptr;
+  auto* ar = Cast<HloAllReduceInstruction>(instr);
+  HloInstruction* dot = ar->mutable_operand(0);
+  if (ar->operand_count() != 1 || dot->opcode() != HloOpcode::kDot ||
+      dot->user_count() != 1 ||
+      MatchReductionComputation(ar->to_apply()) != ReductionKind::SUM) {
+    return nullptr;
+  }
+  auto spec = MatchReduceScatter(ar, world, replicas);
+  if (!spec || spec->split_dim != 0 || spec->group_size != world)
+    return nullptr;
+  const DotDimensionNumbers& dn = dot->dot_dimension_numbers();
+  const HloInstruction* h = dot->operand(0);
+  const HloInstruction* dy = dot->operand(1);
+  const int64_t h_rank = h->shape().dimensions().size();
+  const int64_t dy_rank = dy->shape().dimensions().size();
+  if (dn.lhs_batch_dimensions_size() != 0 ||
+      dn.rhs_batch_dimensions_size() != 0 || h_rank < 2 || dy_rank != h_rank ||
+      dn.lhs_contracting_dimensions_size() != h_rank - 1 ||
+      dn.rhs_contracting_dimensions_size() != dy_rank - 1 ||
+      h->shape().element_type() != BF16 || dy->shape().element_type() != BF16 ||
+      dot->shape().element_type() != BF16) {
+    return nullptr;
+  }
+  for (int64_t d = 0; d < h_rank - 1; ++d) {
+    if (dn.lhs_contracting_dimensions(d) != d ||
+        dn.rhs_contracting_dimensions(d) != d) {
+      return nullptr;
+    }
+  }
+  return spec->dynamic_slice;
+}
+
+// The data gradient of the linear layer whose output gradient is dy: a GEMM on
+// dy through reshapes, bitcasts and copies, once the weight gradient's dot is
+// gone.
+HloInstruction* DataGradient(HloInstruction* dy) {
+  std::vector<HloInstruction*> work = {dy};
+  while (!work.empty()) {
+    HloInstruction* v = work.back();
+    work.pop_back();
+    for (HloInstruction* u : v->users()) {
+      switch (u->opcode()) {
+        case HloOpcode::kReshape:
+        case HloOpcode::kBitcast:
+        case HloOpcode::kCopy:
+          work.push_back(u);
+          break;
+        case HloOpcode::kDot:
+          return u;
+        case HloOpcode::kCustomCall:
+          if (u->custom_call_target() == kTarget &&
+              absl::StrContains(u->raw_backend_config_string(),
+                                "\"matmul_gathered_t\"")) {
+            return u;
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -146,6 +225,59 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
       at += bytes;
       changed = true;
     }
+    // The weight gradients: GEMM + reduce-scatter in the GEMM core's order.
+    std::vector<std::tuple<HloInstruction*, HloInstruction*, HloInstruction*>>
+        reduce_scatters;
+    for (HloInstruction* instr : comp->MakeInstructionPostOrder()) {
+      HloInstruction* ds =
+          MatchWeightGradient(instr, world, module->config().replica_count());
+      if (ds == nullptr) continue;
+      HloInstruction* dot = instr->mutable_operand(0);
+      HloInstruction* h = dot->mutable_operand(0);
+      HloInstruction* dy = dot->mutable_operand(1);
+      const int64_t m = h->shape().dimensions().back();
+      const int64_t n = dy->shape().dimensions().back();
+      const int64_t k = ShapeUtil::ElementsIn(h->shape()) / m;
+      // The operator's support: M split evenly, N a multiple of 128 of at
+      // least 256, K (the tokens) a multiple of 128 of at least 512.
+      if (m % world != 0 || n % 128 != 0 || n < 256 || k % 128 != 0 ||
+          k < 512 || ShapeUtil::ElementsIn(dy->shape()) / n != k) {
+        VLOG(1) << "mori-fused-fsdp: unsupported " << dot->ToShortString();
+        continue;
+      }
+      // gemm_rs.Layout: the GEMM's output, then a band from every rank.
+      const int64_t bytes = AlignUp(AlignUp(m * n * 2) + m * n * 2);
+      if (slot >= options_.max_slots || at + bytes > options_.workspace_bytes) {
+        LOG(WARNING) << "mori-fused-fsdp: no room in MORI's workspace for "
+                     << dot->ToShortString();
+        continue;
+      }
+      const std::string region = absl::StrFormat(
+          "m = %d : i64, n = %d : i64, world = %d : i64, slot = %d : i64, "
+          "data_base = %d : i64",
+          m, n, world, slot, at);
+      HloInstruction* h2d = comp->AddInstruction(
+          HloInstruction::CreateReshape(ShapeUtil::MakeShape(BF16, {k, m}), h));
+      HloInstruction* dy2d = comp->AddInstruction(HloInstruction::CreateReshape(
+          ShapeUtil::MakeShape(BF16, {k, n}), dy));
+      HloInstruction* start = FusedOp(
+          comp, ShapeUtil::MakeShape(S32, {1}), {h2d, dy2d},
+          absl::StrFormat("{op = \"rs_start\", k = %d : i64, walk = 0 : i64, "
+                          "region_end = %d : i64, %s}",
+                          k, at + bytes, region));
+      HloInstruction* done = FusedOp(
+          comp, ds->shape(), {start},
+          absl::StrFormat("{op = \"rs_done\", after = 0 : i64, %s}", region));
+      ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(ds, done));
+      if (HloInstruction* dgrad = DataGradient(dy)) {
+        reduce_scatters.push_back({start, dgrad, done});
+      }
+      VLOG(1) << "mori-fused-fsdp: weight gradient " << m << "x" << n << "x"
+              << k << " in slot " << slot;
+      ++slot;
+      at += bytes;
+      changed = true;
+    }
     // Every start before the computation's first consumer, in the consumers'
     // order: the copy engines move the gathers in the order they start (one
     // queue), and each lands under the GEMMs before its own; left alone, the
@@ -159,6 +291,20 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
           !sites[0].second->IsUserOf(sites[i].first)) {
         ABSL_RETURN_IF_ERROR(
             sites[i].first->AddControlDependencyTo(sites[0].second));
+      }
+    }
+    // Each weight gradient starts before the data gradient of its layer and
+    // finishes after it: the copy engines move the bands while the data
+    // gradient runs. Left alone, the scheduler puts each done right after its
+    // start, and the done waits out the transfers.
+    for (auto [start, dgrad, done] : reduce_scatters) {
+      std::unique_ptr<HloReachabilityMap> reach =
+          HloReachabilityMap::Build(comp);
+      if (!reach->IsReachable(dgrad, start)) {
+        ABSL_RETURN_IF_ERROR(start->AddControlDependencyTo(dgrad));
+      }
+      if (!reach->IsReachable(done, dgrad)) {
+        ABSL_RETURN_IF_ERROR(dgrad->AddControlDependencyTo(done));
       }
     }
   }

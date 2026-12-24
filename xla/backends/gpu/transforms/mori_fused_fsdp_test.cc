@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -34,6 +35,8 @@ limitations under the License.
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
+#include "xla/shape_util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
 namespace {
@@ -134,6 +137,111 @@ ENTRY %main {
   // Both starts before the first consumer, in the consumers' order.
   EXPECT_THAT(starts[1]->control_predecessors(), Contains(starts[0]));
   EXPECT_THAT(forward[0]->control_predecessors(), Contains(starts[1]));
+}
+
+constexpr absl::string_view kWeightGradient = R"(
+HloModule weight_gradient
+
+%sum {
+  %a = bf16[] parameter(0)
+  %b = bf16[] parameter(1)
+  ROOT %add = bf16[] add(%a, %b)
+}
+
+ENTRY %main {
+  %h = bf16[2,1024,1024] parameter(0)
+  %dy = bf16[2,1024,$N] parameter(1)
+  %dw = bf16[1024,$N] dot(%h, %dy), lhs_contracting_dims={0,1},
+    rhs_contracting_dims={0,1}
+  %sum_dw = bf16[1024,$N] all-reduce(%dw), channel_id=1,
+    replica_groups=[1,8]<=[8], use_global_device_ids=true, to_apply=%sum
+  %table = s32[8] constant({0,1,2,3,4,5,6,7})
+  %pid = u32[] partition-id()
+  %id = s32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+  %rank = s32[] reshape(%id)
+  %rows = s32[] constant(128)
+  %offset = s32[] multiply(%rank, %rows)
+  %zero = s32[] constant(0)
+  ROOT %band = bf16[128,$N] dynamic-slice(%sum_dw, %offset, %zero),
+    dynamic_slice_sizes={128,$N}
+}
+)";
+
+TEST_F(MoriFusedFsdpTest, WeightGradient) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      Run(absl::StrReplaceAll(kWeightGradient, {{"$N", "512"}}), true));
+  EXPECT_EQ(Count(*module, HloOpcode::kAllReduce), 0);
+  const HloInstruction* done = module->entry_computation()->root_instruction();
+  EXPECT_THAT(done,
+              GmockMatch(m::CustomCall(m::CustomCall(
+                  m::Reshape(m::Parameter(0)), m::Reshape(m::Parameter(1))))));
+  EXPECT_THAT(done->raw_backend_config_string(), HasSubstr("op = \"rs_done\""));
+  const HloInstruction* start = done->operand(0);
+  EXPECT_THAT(start->raw_backend_config_string(),
+              HasSubstr("op = \"rs_start\", k = 2048 : i64, walk = 0 : i64"));
+  // The GEMM's output, then a band from every rank.
+  EXPECT_THAT(
+      start->raw_backend_config_string(),
+      HasSubstr(absl::StrCat("region_end = ", kControlArea + 2 * 1024 * 512 * 2,
+                             " : i64")));
+  EXPECT_TRUE(ShapeUtil::Equal(start->operand(0)->shape(),
+                               ShapeUtil::MakeShape(BF16, {2048, 1024})));
+}
+
+TEST_F(MoriFusedFsdpTest, WeightGradientOutsideSupport) {
+  // N = 200: not a multiple of 128.
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      Run(absl::StrReplaceAll(kWeightGradient, {{"$N", "200"}}), false));
+  EXPECT_EQ(Count(*module, HloOpcode::kAllReduce), 1);
+}
+
+TEST_F(MoriFusedFsdpTest, WeightGradientAroundDataGradient) {
+  constexpr absl::string_view kHlo = R"(
+HloModule linear_backward
+
+%sum {
+  %a = bf16[] parameter(0)
+  %b = bf16[] parameter(1)
+  ROOT %add = bf16[] add(%a, %b)
+}
+
+ENTRY %main {
+  %h = bf16[2048,1024] parameter(0)
+  %dy = bf16[2048,1024] parameter(1)
+  %w_shard = bf16[128,1024] parameter(2)
+  %w = bf16[1024,1024] all-gather(%w_shard), channel_id=1,
+    replica_groups=[1,8]<=[8], dimensions={0}, use_global_device_ids=true
+  %dh = bf16[2048,1024] dot(%dy, %w), lhs_contracting_dims={1},
+    rhs_contracting_dims={1}
+  %dw = bf16[1024,1024] dot(%h, %dy), lhs_contracting_dims={0},
+    rhs_contracting_dims={0}
+  %sum_dw = bf16[1024,1024] all-reduce(%dw), channel_id=2,
+    replica_groups=[1,8]<=[8], use_global_device_ids=true, to_apply=%sum
+  %table = s32[8] constant({0,1,2,3,4,5,6,7})
+  %pid = u32[] partition-id()
+  %id = s32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+  %rank = s32[] reshape(%id)
+  %rows = s32[] constant(128)
+  %offset = s32[] multiply(%rank, %rows)
+  %zero = s32[] constant(0)
+  %band = bf16[128,1024] dynamic-slice(%sum_dw, %offset, %zero),
+    dynamic_slice_sizes={128,1024}
+  ROOT %out = (bf16[2048,1024], bf16[128,1024]) tuple(%dh, %band)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, Run(kHlo, true));
+  const HloComputation* entry = module->entry_computation();
+  std::vector<HloInstruction*> dgrad = FusedOps(entry, "matmul_gathered_t");
+  std::vector<HloInstruction*> start = FusedOps(entry, "rs_start");
+  std::vector<HloInstruction*> done = FusedOps(entry, "rs_done");
+  ASSERT_EQ(dgrad.size(), 1);
+  ASSERT_EQ(start.size(), 1);
+  ASSERT_EQ(done.size(), 1);
+  // The bands move while the data gradient runs.
+  EXPECT_THAT(dgrad[0]->control_predecessors(), Contains(start[0]));
+  EXPECT_THAT(done[0]->control_predecessors(), Contains(dgrad[0]));
 }
 
 }  // namespace

@@ -32,11 +32,15 @@ namespace gpu {
 // contracts the gathered rows (the forward, x @ W) or columns (the data
 // gradient, dy @ W^T), becomes a mori_fused_op "gather_start" custom call on
 // the shard and a mori_fused_op "matmul_gathered" or "matmul_gathered_t" call
-// that runs the GEMM on the gathered weight as it lands. Each rewritten site
-// gets a region of MORI's workspace: a control slot and room for the gathered
-// weight, laid out after the control area in program order. Sites outside the
-// operators' support (dtype, shapes, one replica group of every partition) or
-// past the workspace stay as they are.
+// that runs the GEMM on the gathered weight as it lands. The weight gradient,
+// a dot contracting every dimension but the last of h and dy, all-reduced over
+// every partition and sliced to this rank's rows, becomes an "rs_start" (the
+// GEMM, its tiles' bands sent as they finish) and an "rs_done" (this rank's
+// band reduced), placed around the data gradient of the same layer. Each
+// rewritten site gets a region of MORI's workspace: a control slot and room for
+// its data, laid out after the control area in program order. Sites outside
+// the operators' support (dtype, shapes, one replica group of every partition)
+// or past the workspace stay as they are.
 class MoriFusedFsdp : public HloModulePass {
  public:
   struct Options {
