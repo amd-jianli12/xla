@@ -22,18 +22,25 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/transforms/double_buffer_loop_unrolling.h"
+#include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
+#include "xla/hlo/transforms/simplifiers/hlo_dce.h"
+#include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
+#include "xla/hlo/transforms/while_loop_trip_count_annotator.h"
+#include "xla/service/hlo_cse.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape_util.h"
@@ -409,6 +416,68 @@ TEST_F(MoriFusedFsdpTest, LoopNotRotated) {
   ASSERT_EQ(starts.size(), 2);
   for (const HloInstruction* start : starts) {
     EXPECT_EQ(start->operand_count(), 1);
+  }
+}
+
+// Whether every two of the computation's mori_fused_op calls on one control
+// slot are ordered, one reaching the other: no two uses of a region overlap.
+bool RegionsInOrder(const HloComputation* comp) {
+  std::unique_ptr<HloReachabilityMap> reach = HloReachabilityMap::Build(comp);
+  absl::flat_hash_map<std::string, std::vector<const HloInstruction*>> slots;
+  for (const HloInstruction* instr : comp->instructions()) {
+    if (instr->opcode() != HloOpcode::kCustomCall ||
+        instr->custom_call_target() != "mori_fused_op") {
+      continue;
+    }
+    const std::string& config = instr->raw_backend_config_string();
+    size_t at = config.find("slot = ");
+    slots[config.substr(at, config.find(' ', at + 7) - at)].push_back(instr);
+  }
+  for (const auto& [slot, calls] : slots) {
+    for (size_t a = 0; a < calls.size(); ++a) {
+      for (size_t b = a + 1; b < calls.size(); ++b) {
+        if (!reach->IsReachable(calls[a], calls[b]) &&
+            !reach->IsReachable(calls[b], calls[a])) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+TEST_F(MoriFusedFsdpTest, UnrolledLoopKeepsEachRegionInOrder) {
+  // Double buffering after the pass puts two copies of every site in a loop
+  // body. The second copy's calls are still ordered after the first's on the
+  // same region, whether the loop rotates or not: the unroller orders the
+  // second copy's readers of the loop state after the first copy's results.
+  for (bool rotate : {true, false}) {
+    ASSERT_OK_AND_ASSIGN(
+        auto module, Run(LoopHlo(2048, 0), true, /*rotate_forward=*/rotate));
+    // As the pipeline simplifies before it: the rotated loop reads the
+    // induction variable through the re-narrowed state and its own copy.
+    ASSERT_OK(RunHloPass(TupleSimplifier(), module.get()).status());
+    ASSERT_OK(RunHloPass(HloCSE(/*is_layout_sensitive=*/false), module.get())
+                  .status());
+    ASSERT_OK(RunHloPass(WhileLoopTripCountAnnotator(), module.get()).status());
+    ASSERT_OK_AND_ASSIGN(bool unrolled,
+                         RunHloPass(DoubleBufferLoopUnrolling(), module.get()));
+    EXPECT_TRUE(unrolled);
+    ASSERT_OK(RunHloPass(TupleSimplifier(), module.get()).status());
+    ASSERT_OK(RunHloPass(HloDCE(), module.get()).status());
+    const HloInstruction* loop = Loop(*module);
+    ASSERT_NE(loop, nullptr);
+    HloComputation* body = loop->while_body();
+    EXPECT_EQ(FusedOps(body, "matmul_gathered").size(), 4) << rotate;
+    EXPECT_TRUE(RegionsInOrder(body)) << rotate;
+    if (!rotate) {
+      // The order rests on control edges: without them the second copy's
+      // starts could overtake the first copy's consumers.
+      for (HloInstruction* instr : body->instructions()) {
+        ASSERT_OK(instr->DropAllControlDeps());
+      }
+      EXPECT_FALSE(RegionsInOrder(body));
+    }
   }
 }
 

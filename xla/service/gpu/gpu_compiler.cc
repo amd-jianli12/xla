@@ -1562,13 +1562,15 @@ void AddDoubleBufferingPasses(const HloModule& module,
       !opts.xla_gpu_enable_while_loop_double_buffering()) {
     unroll_strategy = DoubleBufferLoopUnrolling::UnrollStrategy::kManual;
   }
-  // MORI's fused FSDP operators give each call site a region of the workspace;
-  // a loop body unrolled after the rewrite would have two copies of a site in
-  // flight on one region.
+  // An unrolled body keeps each MORI call site's region in order (the unroller
+  // orders the second copy's readers of the loop state after the first copy's
+  // results), but speeds some models up and slows others: off unless asked.
   if (unroll_strategy.has_value() &&
-      opts.xla_gpu_experimental_mori_fused_fsdp()) {
+      opts.xla_gpu_experimental_mori_fused_fsdp() &&
+      !opts.xla_gpu_experimental_mori_fused_unroll_loops()) {
     LOG(WARNING) << "xla_gpu_experimental_mori_fused_fsdp: while-loop "
-                    "unrolling is off";
+                    "unrolling is off "
+                    "(xla_gpu_experimental_mori_fused_unroll_loops keeps it)";
     unroll_strategy = std::nullopt;
   }
   if (unroll_strategy.has_value()) {

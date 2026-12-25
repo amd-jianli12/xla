@@ -2014,7 +2014,11 @@ message DebugOptions {
   optional int64 xla_gpu_experimental_mori_fused_rotate_backward_below_tokens =
       569;
 
-  // Next id: 570
+  // If true, while loops keep the unrolling another option asks for (double
+  // buffering) with MORI's fused operators.
+  optional bool xla_gpu_experimental_mori_fused_unroll_loops = 570;
+
+  // Next id: 571
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
