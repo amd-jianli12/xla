@@ -65,6 +65,35 @@ class MoriFusedFsdp : public HloModulePass {
   Options options_;
 };
 
+// The most tokens per GPU (the M) of the module's gathered GEMMs on MORI's
+// fused operators, or 0 without any.
+int64_t MoriFusedTokensPerGpu(const HloModule& module);
+
+// Whether the module's while loops keep the unrolling (double buffering) its
+// options ask for with MORI's fused operators: always with
+// xla_gpu_experimental_mori_fused_unroll_loops, else when the gathered GEMMs
+// take fewer tokens per GPU than ..._unroll_below_tokens. Unrolling speeds the
+// steps with short GEMMs up and slows the ones with long GEMMs down.
+bool MoriFusedKeepsUnrolling(const HloModule& module);
+
+// Keeps XLA's small asynchronous collectives (up to 1 MiB of results) off
+// MORI's fused operators: each starts after every mori_fused_op call (or fusion
+// wrapping one) of its computation that it is not already ordered with, so it
+// overlaps XLA's own work rather than MORI's GEMMs and the drains that spin on
+// peers. Large collectives still overlap MORI's calls. Runs right before
+// scheduling, after the collectives are asynchronous and the loops unrolled.
+class MoriFusedFsdpCollectives : public HloModulePass {
+ public:
+  absl::string_view name() const override {
+    return "mori-fused-fsdp-collectives";
+  }
+
+ protected:
+  absl::StatusOr<bool> RunImpl(
+      HloModule* module,
+      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
+};
+
 }  // namespace gpu
 }  // namespace xla
 

@@ -481,6 +481,71 @@ TEST_F(MoriFusedFsdpTest, UnrolledLoopKeepsEachRegionInOrder) {
   }
 }
 
+// A MORI GEMM of M tokens beside three of XLA's collectives: a small one, a
+// large one, and a small one the GEMM reads.
+std::string CollectivesHlo(int64_t m) {
+  return absl::StrReplaceAll(R"(
+HloModule collectives
+
+ENTRY %main {
+  %x = bf16[$M,1024] parameter(0)
+  %t = s32[1] parameter(1)
+  %g_shard = bf16[128] parameter(2)
+  %h_shard = bf16[131072,8] parameter(3)
+  %k_shard = bf16[128] parameter(4)
+  %gs = (bf16[128], bf16[1024]) all-gather-start(%g_shard), channel_id=1,
+    replica_groups=[1,8]<=[8], dimensions={0}, use_global_device_ids=true
+  %gd = bf16[1024] all-gather-done(%gs)
+  %hs = (bf16[131072,8], bf16[1048576,8]) all-gather-start(%h_shard),
+    channel_id=2, replica_groups=[1,8]<=[8], dimensions={0},
+    use_global_device_ids=true
+  %hd = bf16[1048576,8] all-gather-done(%hs)
+  %ks = (bf16[128], bf16[1024]) all-gather-start(%k_shard), channel_id=3,
+    replica_groups=[1,8]<=[8], dimensions={0}, use_global_device_ids=true
+  %kd = bf16[1024] all-gather-done(%ks)
+  %kb = bf16[$M,1024] broadcast(%kd), dimensions={1}
+  %xk = bf16[$M,1024] add(%x, %kb)
+  %y = bf16[$M,1024] custom-call(%t, %xk), custom_call_target="mori_fused_op",
+    api_version=API_VERSION_TYPED_FFI,
+    backend_config="{op = \"matmul_gathered\", m = $M : i64, n = 1024 : i64, k = 1024 : i64}"
+  ROOT %out = (bf16[$M,1024], bf16[1024], bf16[1048576,8]) tuple(%y, %gd, %hd)
+}
+)",
+                             {{"$M", absl::StrCat(m)}});
+}
+
+TEST_F(MoriFusedFsdpTest, SmallCollectivesStartAfterMoriCalls) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(CollectivesHlo(2048)));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       RunHloPass(MoriFusedFsdpCollectives(), module.get()));
+  EXPECT_TRUE(changed);
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* gemm = entry->GetInstructionWithName("y");
+  // The small collective the GEMM does not wait for starts after it; the
+  // large one, and the one it reads, keep their places.
+  EXPECT_THAT(entry->GetInstructionWithName("gs")->control_predecessors(),
+              Contains(gemm));
+  EXPECT_TRUE(
+      entry->GetInstructionWithName("hs")->control_predecessors().empty());
+  EXPECT_TRUE(
+      entry->GetInstructionWithName("ks")->control_predecessors().empty());
+}
+
+TEST_F(MoriFusedFsdpTest, UnrollingKeptForShortGemms) {
+  // Loops keep their unrolling below 4,096 tokens per GPU, or when asked.
+  for (int64_t m : {2048, 4096}) {
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnVerifiedModule(CollectivesHlo(m)));
+    EXPECT_EQ(MoriFusedTokensPerGpu(*module), m);
+    EXPECT_EQ(MoriFusedKeepsUnrolling(*module), m < 4096) << m;
+    module->mutable_config()
+        .mutable_debug_options()
+        .set_xla_gpu_experimental_mori_fused_unroll_loops(true);
+    EXPECT_TRUE(MoriFusedKeepsUnrolling(*module)) << m;
+  }
+}
+
 TEST_F(MoriFusedFsdpTest, BackwardLoopRotatesBelowThreshold) {
   // A loop of data gradients rotates below 4,096 tokens per GPU only.
   for (int64_t m : {2048, 4096}) {

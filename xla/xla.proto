@@ -2018,7 +2018,16 @@ message DebugOptions {
   // buffering) with MORI's fused operators.
   optional bool xla_gpu_experimental_mori_fused_unroll_loops = 570;
 
-  // Next id: 571
+  // While loops keep that unrolling when MORI's gathered GEMMs take fewer tokens
+  // per GPU than this (0: only with ..._unroll_loops).
+  optional int64 xla_gpu_experimental_mori_fused_unroll_below_tokens = 571;
+
+  // If true, in programs whose loops keep their unrolling with MORI's fused
+  // operators, XLA's small collectives start after every MORI call they are not
+  // ordered with.
+  optional bool xla_gpu_experimental_mori_fused_small_collectives_off = 572;
+
+  // Next id: 573
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

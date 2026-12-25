@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "xla/comparison_util.h"
@@ -43,6 +44,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/utils/hlo_query.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/collective_opt_utils.h"
 #include "xla/service/hlo_creation_utils.h"
@@ -77,6 +79,32 @@ HloInstruction* FusedOp(HloComputation* comp, const Shape& shape,
 }
 
 int64_t AlignUp(int64_t x) { return (x + 4095) / 4096 * 4096; }
+
+// Collectives up to this many bytes of results are latency-bound: overlapping
+// them with MORI's calls hides little and holds every rank to the slowest.
+constexpr int64_t kSmallCollectiveBytes = int64_t{1} << 20;
+
+int64_t ArrayBytes(const Shape& shape) {
+  int64_t bytes = 0;
+  ShapeUtil::ForEachLeafShape(shape, [&](const Shape& leaf, const ShapeIndex&) {
+    bytes += ShapeUtil::ByteSizeOfElements(leaf);
+  });
+  return bytes;
+}
+
+// A mori_fused_op call, or a fusion around one (XLA wraps a call that reads a
+// dynamic slice in a dynamic-slice fusion).
+bool IsMoriCall(const HloInstruction* instr) {
+  if (instr->opcode() == HloOpcode::kCustomCall) {
+    return instr->custom_call_target() == kTarget;
+  }
+  if (instr->opcode() != HloOpcode::kFusion) return false;
+  for (const HloInstruction* inner :
+       instr->fused_instructions_computation()->instructions()) {
+    if (IsMoriCall(inner)) return true;
+  }
+  return false;
+}
 
 // The weight gradient: a dot that contracts every dimension but the last of
 // both operands (h [.., M], dy [.., N] -> dW [M, N], BF16), all-reduced with
@@ -560,6 +588,72 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
     for (auto [start, dgrad, done] : sites.reduce_scatters) {
       ABSL_RETURN_IF_ERROR(Order(comp, start, dgrad));
       ABSL_RETURN_IF_ERROR(Order(comp, dgrad, done));
+    }
+  }
+  return changed;
+}
+
+int64_t MoriFusedTokensPerGpu(const HloModule& module) {
+  int64_t tokens = 0;
+  for (const HloComputation* comp : module.computations()) {
+    for (const HloInstruction* instr : comp->instructions()) {
+      if (instr->opcode() != HloOpcode::kCustomCall ||
+          instr->custom_call_target() != kTarget) {
+        continue;
+      }
+      const std::string& config = instr->raw_backend_config_string();
+      if (!absl::StrContains(config, "op = \"matmul_gathered")) continue;
+      const size_t at = config.find(", m = ");
+      int64_t m = 0;
+      if (at != std::string::npos &&
+          absl::SimpleAtoi(
+              config.substr(at + 6, config.find(' ', at + 6) - at - 6), &m)) {
+        tokens = std::max(tokens, m);
+      }
+    }
+  }
+  return tokens;
+}
+
+bool MoriFusedKeepsUnrolling(const HloModule& module) {
+  const DebugOptions& opts = module.config().debug_options();
+  if (opts.xla_gpu_experimental_mori_fused_unroll_loops()) return true;
+  const int64_t tokens = MoriFusedTokensPerGpu(module);
+  return tokens > 0 &&
+         tokens < opts.xla_gpu_experimental_mori_fused_unroll_below_tokens();
+}
+
+absl::StatusOr<bool> MoriFusedFsdpCollectives::RunImpl(
+    HloModule* module,
+    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  bool changed = false;
+  for (HloComputation* comp :
+       module->MakeNonfusionComputations(execution_threads)) {
+    std::vector<HloInstruction*> calls, starts;
+    for (HloInstruction* instr : comp->instructions()) {
+      if (IsMoriCall(instr)) {
+        calls.push_back(instr);
+      } else if (hlo_query::IsAsyncCollectiveStartOp(
+                     instr, /*include_send_recv=*/false) &&
+                 instr->user_count() == 1 &&
+                 ArrayBytes(instr->users()[0]->shape()) <=
+                     kSmallCollectiveBytes) {
+        starts.push_back(instr);
+      }
+    }
+    if (calls.empty()) continue;
+    for (HloInstruction* start : starts) {
+      // A call the start does not reach cannot follow it: ordering the call
+      // first closes no cycle.
+      std::unique_ptr<HloReachabilityMap> reach =
+          HloReachabilityMap::Build(comp);
+      for (HloInstruction* call : calls) {
+        if (!reach->IsReachable(call, start) &&
+            !reach->IsReachable(start, call)) {
+          ABSL_RETURN_IF_ERROR(call->AddControlDependencyTo(start));
+          changed = true;
+        }
+      }
     }
   }
   return changed;

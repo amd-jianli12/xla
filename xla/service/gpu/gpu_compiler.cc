@@ -1564,13 +1564,15 @@ void AddDoubleBufferingPasses(const HloModule& module,
   }
   // An unrolled body keeps each MORI call site's region in order (the unroller
   // orders the second copy's readers of the loop state after the first copy's
-  // results), but speeds some models up and slows others: off unless asked.
+  // results); whether it pays depends on the GEMMs' length.
   if (unroll_strategy.has_value() &&
       opts.xla_gpu_experimental_mori_fused_fsdp() &&
-      !opts.xla_gpu_experimental_mori_fused_unroll_loops()) {
+      !MoriFusedKeepsUnrolling(module)) {
     LOG(WARNING) << "xla_gpu_experimental_mori_fused_fsdp: while-loop "
-                    "unrolling is off "
-                    "(xla_gpu_experimental_mori_fused_unroll_loops keeps it)";
+                    "unrolling is off (the gathered GEMMs take "
+                 << MoriFusedTokensPerGpu(module)
+                 << " tokens per GPU; "
+                    "xla_gpu_experimental_mori_fused_unroll_loops keeps it)";
     unroll_strategy = std::nullopt;
   }
   if (unroll_strategy.has_value()) {
@@ -3195,6 +3197,15 @@ absl::Status GpuCompiler::RunPreSchedulingPasses(
   }
   // GpuCopyAsyncWrapper is disabled when xla_gpu_async_copy_min_bytes is -1.
   pipeline.AddPass<GpuCopyAsyncWrapper>();
+  if (const DebugOptions& opts = module->config().debug_options();
+      opts.xla_gpu_experimental_mori_fused_fsdp() &&
+      opts.xla_gpu_experimental_mori_fused_small_collectives_off() &&
+      (opts.xla_gpu_enable_while_loop_double_buffering() ||
+       opts.xla_gpu_enable_while_loop_unrolling() !=
+           DebugOptions::WHILE_LOOP_UNROLLING_NO_UNROLL) &&
+      MoriFusedKeepsUnrolling(*module)) {
+    pipeline.AddPass<MoriFusedFsdpCollectives>();
+  }
   if (module->config().debug_options().xla_gpu_collect_cost_model_stats()) {
     GpuHloCostAnalysis::Options cost_analysis_options{
         ShapeSizeBytesFunction(),
