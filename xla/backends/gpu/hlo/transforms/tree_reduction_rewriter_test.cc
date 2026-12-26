@@ -23,8 +23,10 @@ limitations under the License.
 
 #include "absl/strings/string_view.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 
@@ -41,7 +43,77 @@ class TreeReductionRewriterTest : public HloHardwareIndependentTestBase {
     RunAndFilecheckHloRewrite(
         hlo, gpu::TreeReductionRewriter{device_description}, expected);
   }
+
+  // A GPU with 256 cores and 64-wide warps, where an 8,192-row column
+  // reduction fits one kernel.
+  void CheckTreeRewriterOn256Cores(absl::string_view hlo,
+                                   std::optional<absl::string_view> expected,
+                                   const HloModuleConfig* config = nullptr) {
+    ASSERT_OK_AND_ASSIGN(stream_executor::DeviceDescription device_description,
+                         stream_executor::DeviceDescription::FromProto(
+                             stream_executor::GpuDeviceInfoProto{}));
+    device_description.set_threads_per_warp(64);
+    device_description.set_core_count(256);
+    RunAndFilecheckHloRewrite(hlo,
+                              gpu::TreeReductionRewriter{device_description},
+                              expected, /*after_pass_checks=*/nullptr, config);
+  }
 };
+
+constexpr absl::string_view kColumnReduction8192x5120 = R"(
+HloModule m
+
+add {
+  accum = f32[] parameter(0)
+  op = f32[] parameter(1)
+  ROOT out = f32[] add(accum, op)
+}
+
+ENTRY main {
+  input = f32[8192,5120] parameter(0)
+  zero = f32[] constant(0)
+  ROOT out = f32[5120] reduce(input, zero), dimensions={0}, to_apply=add
+}
+)";
+
+TEST_F(TreeReductionRewriterTest, ColumnReductionSplitForParallelism) {
+  // 40 blocks of 128 columns for 256 cores: 16 groups of 512 rows fill them.
+  CheckTreeRewriterOn256Cores(kColumnReduction8192x5120,
+                              R"(
+// CHECK:  [[input_0:%[^ ]+]] = f32[8192,5120]{1,0} parameter(0)
+// CHECK:  [[bitcast_1:%[^ ]+]] = f32[16,512,5120]{2,1,0} bitcast([[input_0]])
+// CHECK:  [[reduce_2:%[^ ]+]] = f32[16,5120]{1,0} reduce([[bitcast_1]], [[zero_3:%[^ ]+]]), dimensions={1}, to_apply=[[add_4:%[^ ]+]]
+// CHECK:  ROOT [[out_5:%[^ ]+]] = f32[5120]{0} reduce([[reduce_2]], [[zero_3]]), dimensions={0}, to_apply=[[add_4]]
+      )");
+}
+
+TEST_F(TreeReductionRewriterTest, ColumnReductionFillingTheGpuNotSplit) {
+  const char* hlo = R"(
+HloModule m
+
+add {
+  accum = f32[] parameter(0)
+  op = f32[] parameter(1)
+  ROOT out = f32[] add(accum, op)
+}
+
+ENTRY main {
+  input = f32[2048,65536] parameter(0)
+  zero = f32[] constant(0)
+  ROOT out = f32[65536] reduce(input, zero), dimensions={0}, to_apply=add
+}
+)";
+  CheckTreeRewriterOn256Cores(hlo, std::nullopt);
+}
+
+TEST_F(TreeReductionRewriterTest, ColumnReductionNotSplitWithOptionOff) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  DebugOptions debug_options = config.debug_options();
+  debug_options
+      .set_xla_gpu_experimental_split_column_reductions_for_parallelism(false);
+  config.set_debug_options(debug_options);
+  CheckTreeRewriterOn256Cores(kColumnReduction8192x5120, std::nullopt, &config);
+}
 
 TEST_F(TreeReductionRewriterTest, RowReductionSingleDimensionNoBatched) {
   const char* hlo = R"(

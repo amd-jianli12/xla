@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -103,12 +104,21 @@ class ReductionRewriterVisitor : public DfsHloRewriteVisitor {
     }
     ReductionDimensions reduction_dims =
         GetReductionKindAndContiguousComponents(*hlo);
+    auto sorted_dims_to_reduce = SortByPhysicalIndex(
+        reduce->dimensions(), reduce->inputs()[0]->shape().layout());
     if (ReductionIsRaceFree(reduction_dims, device_description_)) {
+      if (config.debug_options()
+              .xla_gpu_experimental_split_column_reductions_for_parallelism()) {
+        if (std::optional<SplitParams> split_params = ColumnSplitForParallelism(
+                reduce, reduction_dims, sorted_dims_to_reduce)) {
+          VLOG(2) << "Splitting a column reduction for parallelism";
+          return SplitReductionDimension(reduce, *split_params,
+                                         sorted_dims_to_reduce);
+        }
+      }
       VLOG(3) << "Base case: dimensions fit";
       return absl::OkStatus();
     }
-    auto sorted_dims_to_reduce = SortByPhysicalIndex(
-        reduce->dimensions(), reduce->inputs()[0]->shape().layout());
     CHECK_LE(sorted_dims_to_reduce.size(), 2);
 
     // If the major reduced dimension does not fit, reduce the minor dimension
@@ -248,6 +258,44 @@ class ReductionRewriterVisitor : public DfsHloRewriteVisitor {
     }
     return SplitParams{static_cast<int64_t>(best_k1),
                        static_cast<int64_t>(best_k2), reduced_dim};
+  }
+
+  // A race-free column reduction runs as one kernel whose blocks each reduce
+  // every row of their columns: 32 columns per block times the vector width
+  // (up to 4), so few columns leave most of the GPU idle. Splits the rows into
+  // groups, a block row each, until the grid has two blocks per core, keeping
+  // at least kMinRowsPerGroup rows in a group; the groups' partial sums are
+  // then reduced by a second, small column reduction.
+  std::optional<SplitParams> ColumnSplitForParallelism(
+      HloReduceInstruction* reduce, const ReductionDimensions& reduction_dims,
+      absl::Span<const int64_t> sorted_dims_to_reduce) {
+    constexpr int64_t kColumnsPerBlock = 32 * 4;
+    constexpr int64_t kMinRowsPerGroup = 128;
+    constexpr int64_t kMinElements = int64_t{1} << 20;
+    if (reduction_dims.is_row_reduction || sorted_dims_to_reduce.size() != 1) {
+      return std::nullopt;
+    }
+    const int64_t rows =
+        reduction_dims.dimensions[ReductionDimensions::kColReducedDimension];
+    const int64_t blocks =
+        reduction_dims.dimensions[ReductionDimensions::kColMajorKeptDimension] *
+        CeilOfRatio(
+            reduction_dims
+                .dimensions[ReductionDimensions::kColMinorKeptDimension],
+            kColumnsPerBlock);
+    if (rows * blocks * kColumnsPerBlock < kMinElements) {
+      return std::nullopt;
+    }
+    const int64_t target_blocks = 2 * device_description_.core_count();
+    int64_t groups = 1;
+    while (blocks * groups < target_blocks && rows % (groups * 2) == 0 &&
+           rows / (groups * 2) >= kMinRowsPerGroup) {
+      groups *= 2;
+    }
+    if (groups == 1) {
+      return std::nullopt;
+    }
+    return SplitParams{groups, rows / groups, sorted_dims_to_reduce.back()};
   }
 
   // Replaces the original reduce with pad->reshape>inner_reduce->outer_reduce.
