@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/sol_gpu_cost_model.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
+#include "xla/backends/gpu/hlo/utils/dynamic_slicing_utils.h"
 #include "xla/backends/gpu/hlo/utils/flag_utils.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -577,6 +578,23 @@ LatencyEstimator::TimeCost SolLatencyEstimator::NodeCost(
     VLOG(10) << "NodeCost: Matmul cost from matmul_interpolator for "
              << instr->name() << ": " << cost << " us";
     return cost;
+  }
+
+  // A dynamic-slice fusion runs its hero, a library call that reads or writes
+  // slices in place, so a GEMM there costs what the GEMM does.
+  if (GetCustomFusionConfigName(instr) == kDynamicSliceFusionConfigName) {
+    for (const HloInstruction* fused :
+         instr->fused_instructions_computation()->instructions()) {
+      if (std::optional<absl::Duration> matmul_duration =
+              matmul_interpolator_->EstimatedRuntime(*fused);
+          matmul_duration.has_value()) {
+        TimeCost cost = absl::ToDoubleMicroseconds(*matmul_duration);
+        VLOG(10) << "NodeCost: Matmul cost from matmul_interpolator for "
+                 << fused->name() << " in " << instr->name() << ": " << cost
+                 << " us";
+        return cost;
+      }
+    }
   }
 
   LatencyEstimator::TimeCost cost_in_us;

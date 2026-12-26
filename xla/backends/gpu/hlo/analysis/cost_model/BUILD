@@ -71,6 +71,7 @@ cc_library(
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/backends/gpu/hlo/transforms/collectives:collective_ops_utils",
+        "//xla/backends/gpu/hlo/utils:dynamic_slicing_utils",
         "//xla/backends/gpu/hlo/utils:flag_utils",
         "//xla/hlo/analysis:hlo_dataflow_analysis",
         "//xla/hlo/ir:hlo",
