@@ -2027,7 +2027,13 @@ message DebugOptions {
   // ordered with.
   optional bool xla_gpu_experimental_mori_fused_small_collectives_off = 572;
 
-  // Next id: 573
+  // If true, slices of a computation's parameters that pass through an
+  // optimization barrier (a rematerialized scan's residuals) are taken at the
+  // barrier's users, so they need not be copied before it.
+  optional bool xla_gpu_experimental_sink_slices_past_optimization_barriers =
+      573;
+
+  // Next id: 574
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

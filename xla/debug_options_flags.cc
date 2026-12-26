@@ -450,6 +450,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_mori_fused_unroll_loops(false);
   opts.set_xla_gpu_experimental_mori_fused_unroll_below_tokens(4096);
   opts.set_xla_gpu_experimental_mori_fused_small_collectives_off(true);
+  opts.set_xla_gpu_experimental_sink_slices_past_optimization_barriers(true);
   opts.set_xla_gpu_filter_kernels_spilling_registers_on_autotuning(true);
   opts.set_xla_gpu_fail_ptx_compilation_on_register_spilling(false);
   opts.set_xla_gpu_llvm_verification_level(0);
@@ -4164,6 +4165,16 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
       "In programs whose loops keep their unrolling with MORI's fused "
       "operators, start XLA's small collectives after every MORI call they "
       "are not ordered with."));
+  flag_list->push_back(tsl::Flag(
+      "xla_gpu_experimental_sink_slices_past_optimization_barriers",
+      bool_setter_for(
+          &DebugOptions::
+              set_xla_gpu_experimental_sink_slices_past_optimization_barriers),
+      debug_options
+          ->xla_gpu_experimental_sink_slices_past_optimization_barriers(),
+      "Take the slices of a computation's parameters that pass through an "
+      "optimization barrier at the barrier's users, so they need not be "
+      "copied before it."));
 }  // NOLINT(readability/fn_size)
 
 // Allocates flag_values and flag_objects; this function must not be called more

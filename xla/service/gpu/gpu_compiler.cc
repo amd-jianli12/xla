@@ -136,6 +136,7 @@ limitations under the License.
 #include "xla/backends/gpu/transforms/layout_assignment.h"
 #include "xla/backends/gpu/transforms/mori_fused_fsdp.h"
 #include "xla/backends/gpu/transforms/move_copy_to_users.h"
+#include "xla/backends/gpu/transforms/optimization_barrier_slice_sinker.h"
 #include "xla/backends/gpu/transforms/pdl_launch_annotation.h"
 #include "xla/backends/gpu/transforms/ragged_all_to_all_canonicalizer.h"
 #include "xla/backends/gpu/transforms/ragged_all_to_all_decomposer.h"
@@ -2017,6 +2018,19 @@ absl::Status GpuCompiler::OptimizeHloModule(
     pipeline.AddPass<HloDCE>();
     ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
     DumpHloModuleIfEnabled(*hlo_module, "after_mori_fused_fsdp");
+  }
+
+  // After MoriFusedFsdp, which finds the weights' slices behind the barrier,
+  // and before fusion and dynamic-slice fusion, which then read slices in
+  // place.
+  if (hlo_module->config()
+          .debug_options()
+          .xla_gpu_experimental_sink_slices_past_optimization_barriers()) {
+    HloPassPipeline pipeline("optimization-barrier-slice-sinker",
+                             compilation_stats);
+    pipeline.AddPass<OptimizationBarrierSliceSinker>();
+    pipeline.AddPass<HloDCE>();
+    ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
   }
 
   ABSL_RETURN_IF_ERROR(RunOptimizationPasses(

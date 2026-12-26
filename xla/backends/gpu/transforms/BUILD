@@ -3297,6 +3297,38 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "optimization_barrier_slice_sinker",
+    srcs = ["optimization_barrier_slice_sinker.cc"],
+    hdrs = ["optimization_barrier_slice_sinker.h"],
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "optimization_barrier_slice_sinker_test",
+    srcs = ["optimization_barrier_slice_sinker_test.cc"],
+    deps = [
+        ":optimization_barrier_slice_sinker",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:pattern_matcher_gmock",
+        "//xla/service:pattern_matcher",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "composite_rewriter",
     srcs = ["composite_rewriter.cc"],
     hdrs = ["composite_rewriter.h"],

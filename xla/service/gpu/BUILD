@@ -1985,6 +1985,7 @@ cc_library(
         "//xla/backends/gpu/transforms:horizontal_fusion",
         "//xla/backends/gpu/transforms:layout_assignment",
         "//xla/backends/gpu/transforms:move_copy_to_users",
+        "//xla/backends/gpu/transforms:optimization_barrier_slice_sinker",
         "//xla/backends/gpu/transforms:pdl_launch_annotation",
         "//xla/backends/gpu/transforms:ragged_all_to_all_canonicalizer",
         "//xla/backends/gpu/transforms:ragged_all_to_all_decomposer",
