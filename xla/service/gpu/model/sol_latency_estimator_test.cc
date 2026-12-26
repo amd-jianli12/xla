@@ -370,6 +370,49 @@ ENTRY e {
       /*expected_latency=*/absl::Microseconds(8),
   };
 
+  EstimatorTestCase dynamic_slice_fusion_cublas_matmul_bf16 = {
+      /*test_name=*/"dynamic_slice_fusion_cublas_matmul_bf16",
+      /*module_string=*/R"(
+HloModule m
+
+dsf {
+  p0 = bf16[2,1024,1024] parameter(0)
+  p1 = bf16[1024,1024] parameter(1)
+  i = s32[] parameter(2)
+  c0 = s32[] constant(0)
+  ds = bf16[1,1024,1024] dynamic-slice(p0, i, c0, c0),
+    dynamic_slice_sizes={1,1024,1024}
+  slice = bf16[1024,1024] bitcast(ds)
+  ROOT gemm = (bf16[1024,1024], s8[2097152]) custom-call(slice, p1),
+    custom_call_target="__cublas$lt$matmul",
+    backend_config={
+      "gemm_backend_config":{
+        "alpha_real":1,
+        "beta":1,
+        "dot_dimension_numbers": {
+          "lhs_contracting_dimensions":["1"],
+          "rhs_contracting_dimensions":["1"],
+          "lhs_batch_dimensions":[],
+          "rhs_batch_dimensions":[]
+        }
+      }
+    }
+}
+
+ENTRY e {
+  p0 = bf16[2,1024,1024] parameter(0)
+  p1 = bf16[1024,1024] parameter(1)
+  i = s32[] parameter(2)
+  ROOT _ = (bf16[1024,1024], s8[2097152]) fusion(p0, p1, i), kind=kCustom,
+    calls=dsf,
+    backend_config={"fusion_backend_config":{"kind":"__custom_fusion",
+      "custom_fusion_config":{"name":"dynamic_slice_fusion"}}}
+})",
+      /*opcode_to_find=*/HloOpcode::kFusion,
+      /*cost_type=*/CostType::kNodeCost,
+      /*expected_latency=*/absl::Microseconds(8),
+  };
+
   EstimatorTestCase cublaslt_matmul_mixed_fp8_batch1_1024_1024_1024 = {
       /*test_name=*/"cublas_matmul_mixed_fp8_batch1_1024_1024_1024",
       /*module_string=*/R"(
@@ -642,6 +685,7 @@ ENTRY main {
           matmul_f32_batch4_256_1024_256,
           triton_matmul_bf16_batch1_1024_1024_1024,
           cublas_matmul_bf16_batch1_1024_1024_1024,
+          dynamic_slice_fusion_cublas_matmul_bf16,
           simple_fusion_elementwise,
           pallas_custom_call,
           noop};

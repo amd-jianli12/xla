@@ -576,6 +576,23 @@ LatencyEstimator::TimeCost SolLatencyEstimator::NodeCost(
     return cost;
   }
 
+  // A dynamic-slice fusion runs its hero, a library call that reads or writes
+  // slices in place, so a GEMM there costs what the GEMM does.
+  if (GetCustomFusionConfigName(instr) == kDynamicSliceFusionConfigName) {
+    for (const HloInstruction* fused :
+         instr->fused_instructions_computation()->instructions()) {
+      if (std::optional<absl::Duration> matmul_duration =
+              matmul_interpolator_->EstimatedRuntime(*fused);
+          matmul_duration.has_value()) {
+        TimeCost cost = absl::ToDoubleMicroseconds(*matmul_duration);
+        VLOG(10) << "NodeCost: Matmul cost from matmul_interpolator for "
+                 << fused->name() << " in " << instr->name() << ": " << cost
+                 << " us";
+        return cost;
+      }
+    }
+  }
+
   LatencyEstimator::TimeCost cost_in_us;
   // Custom fusion ops are hard to estimate, so we only use the performance
   // model for loop and input fusions. Otherwise we return a small cost to make
