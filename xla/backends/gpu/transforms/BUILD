@@ -4080,7 +4080,9 @@ xla_cc_test(
     ],
     deps = [
         ":tree_reduction_rewriter",
+        "//xla:xla_proto_cc",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/service:hlo_module_config",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:device_description_proto_cc",
         "@com_google_absl//absl/strings",

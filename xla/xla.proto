@@ -2033,7 +2033,12 @@ message DebugOptions {
   optional bool xla_gpu_experimental_sink_slices_past_optimization_barriers =
       573;
 
-  // Next id: 574
+  // If true, a column reduction that fits one kernel but would leave most of
+  // the GPU's cores idle is split into row groups, reduced in a second kernel.
+  optional bool xla_gpu_experimental_split_column_reductions_for_parallelism =
+      574;
+
+  // Next id: 575
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

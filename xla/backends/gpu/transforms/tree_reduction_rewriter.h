@@ -73,6 +73,14 @@ namespace gpu {
 // f32[A, Q, C] inner_reduce = reduce(reshaped, dimensions={2})
 // f32[A, C] outer_reduce = reduce(inner_reduce, dimensions={1})
 //
+// Case 4: Column reduction that fits, on too few blocks
+// -------------------------------------------------------------------
+//
+// The same rewrite with B split into G groups of B/G rows, when B fits one
+// kernel but its blocks (32 x 4 columns of C each, for every A) would fill
+// less than two per core, and each group keeps at least 128 rows
+// (xla_gpu_experimental_split_column_reductions_for_parallelism).
+//
 class TreeReductionRewriter : public HloModulePass {
  public:
   explicit TreeReductionRewriter(
