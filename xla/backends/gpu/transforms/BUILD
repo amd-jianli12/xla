@@ -3286,6 +3286,7 @@ xla_cc_test(
         "//xla/service:hlo_cse",
         "//xla/service:hlo_module_config",
         "//xla/service:pattern_matcher",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",

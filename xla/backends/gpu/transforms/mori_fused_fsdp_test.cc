@@ -22,6 +22,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -543,6 +544,163 @@ TEST_F(MoriFusedFsdpTest, UnrollingKeptForShortGemms) {
         .mutable_debug_options()
         .set_xla_gpu_experimental_mori_fused_unroll_loops(true);
     EXPECT_TRUE(MoriFusedKeepsUnrolling(*module)) << m;
+  }
+}
+
+// A backward loop of two linears: each gathers its weight for its data
+// gradient and reduce-scatters its weight gradient into a stacked buffer.
+constexpr absl::string_view kBackwardLoop = R"(
+HloModule backward
+
+%sum {
+  %a = bf16[] parameter(0)
+  %b = bf16[] parameter(1)
+  ROOT %add = bf16[] add(%a, %b)
+}
+
+%cond {
+  %p = (s32[], bf16[2048,1024], bf16[2048,1024], bf16[4,128,1024],
+    bf16[4,128,1024], bf16[4,128,1024], bf16[4,128,1024]) parameter(0)
+  %i = s32[] get-tuple-element(%p), index=0
+  %n = s32[] constant(4)
+  ROOT %lt = pred[] compare(%i, %n), direction=LT
+}
+
+%body {
+  %p = (s32[], bf16[2048,1024], bf16[2048,1024], bf16[4,128,1024],
+    bf16[4,128,1024], bf16[4,128,1024], bf16[4,128,1024]) parameter(0)
+  %i = s32[] get-tuple-element(%p), index=0
+  %dy = bf16[2048,1024] get-tuple-element(%p), index=1
+  %h = bf16[2048,1024] get-tuple-element(%p), index=2
+  %wa = bf16[4,128,1024] get-tuple-element(%p), index=3
+  %wb = bf16[4,128,1024] get-tuple-element(%p), index=4
+  %ga = bf16[4,128,1024] get-tuple-element(%p), index=5
+  %gb = bf16[4,128,1024] get-tuple-element(%p), index=6
+  %zero = s32[] constant(0)
+  %table = s32[8] constant({0,1,2,3,4,5,6,7})
+  %pid = u32[] partition-id()
+  %id = s32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+  %rank = s32[] reshape(%id)
+  %rows = s32[] constant(128)
+  %offset = s32[] multiply(%rank, %rows)
+  %a_slice = bf16[1,128,1024] dynamic-slice(%wa, %i, %zero, %zero),
+    dynamic_slice_sizes={1,128,1024}
+  %a_shard = bf16[128,1024] reshape(%a_slice)
+  %a = bf16[1024,1024] all-gather(%a_shard), channel_id=1,
+    replica_groups=[1,8]<=[8], dimensions={0}, use_global_device_ids=true
+  %da = bf16[2048,1024] dot(%dy, %a), lhs_contracting_dims={1},
+    rhs_contracting_dims={1}
+  %dwa = bf16[1024,1024] dot(%h, %dy), lhs_contracting_dims={0},
+    rhs_contracting_dims={0}
+  %sa = bf16[1024,1024] all-reduce(%dwa), channel_id=2,
+    replica_groups=[1,8]<=[8], use_global_device_ids=true, to_apply=%sum
+  %band_a = bf16[128,1024] dynamic-slice(%sa, %offset, %zero),
+    dynamic_slice_sizes={128,1024}
+  %band_a3 = bf16[1,128,1024] reshape(%band_a)
+  %ga_next = bf16[4,128,1024] dynamic-update-slice(%ga, %band_a3, %i, %zero,
+    %zero)
+  %b_slice = bf16[1,128,1024] dynamic-slice(%wb, %i, %zero, %zero),
+    dynamic_slice_sizes={1,128,1024}
+  %b_shard = bf16[128,1024] reshape(%b_slice)
+  %b = bf16[1024,1024] all-gather(%b_shard), channel_id=3,
+    replica_groups=[1,8]<=[8], dimensions={0}, use_global_device_ids=true
+  %db = bf16[2048,1024] dot(%da, %b), lhs_contracting_dims={1},
+    rhs_contracting_dims={1}
+  %dwb = bf16[1024,1024] dot(%h, %da), lhs_contracting_dims={0},
+    rhs_contracting_dims={0}
+  %sb = bf16[1024,1024] all-reduce(%dwb), channel_id=4,
+    replica_groups=[1,8]<=[8], use_global_device_ids=true, to_apply=%sum
+  %band_b = bf16[128,1024] dynamic-slice(%sb, %offset, %zero),
+    dynamic_slice_sizes={128,1024}
+  %band_b3 = bf16[1,128,1024] reshape(%band_b)
+  %gb_next = bf16[4,128,1024] dynamic-update-slice(%gb, %band_b3, %i, %zero,
+    %zero)
+  %one = s32[] constant(1)
+  %next = s32[] add(%i, %one)
+  ROOT %out = (s32[], bf16[2048,1024], bf16[2048,1024], bf16[4,128,1024],
+    bf16[4,128,1024], bf16[4,128,1024], bf16[4,128,1024])
+    tuple(%next, %db, %h, %wa, %wb, %ga_next, %gb_next)
+}
+
+ENTRY %main {
+  %dy = bf16[2048,1024] parameter(0)
+  %h = bf16[2048,1024] parameter(1)
+  %wa = bf16[4,128,1024] parameter(2)
+  %wb = bf16[4,128,1024] parameter(3)
+  %ga = bf16[4,128,1024] parameter(4)
+  %gb = bf16[4,128,1024] parameter(5)
+  %zero = s32[] constant(0)
+  %init = (s32[], bf16[2048,1024], bf16[2048,1024], bf16[4,128,1024],
+    bf16[4,128,1024], bf16[4,128,1024], bf16[4,128,1024])
+    tuple(%zero, %dy, %h, %wa, %wb, %ga, %gb)
+  %loop = (s32[], bf16[2048,1024], bf16[2048,1024], bf16[4,128,1024],
+    bf16[4,128,1024], bf16[4,128,1024], bf16[4,128,1024])
+    while(%init), condition=%cond, body=%body
+  %ga_out = bf16[4,128,1024] get-tuple-element(%loop), index=5
+  %gb_out = bf16[4,128,1024] get-tuple-element(%loop), index=6
+  ROOT %r = (bf16[4,128,1024], bf16[4,128,1024]) tuple(%ga_out, %gb_out)
+}
+)";
+
+TEST_F(MoriFusedFsdpTest, LastBackwardGathersAfterTheirReduceScatters) {
+  for (int64_t late : {0, 1}) {
+    HloModuleConfig config = GetModuleConfigForTest(/*replica_count=*/1,
+                                                    /*num_partitions=*/8);
+    config.set_use_spmd_partitioning(true);
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnVerifiedModule(kBackwardLoop, config));
+    MoriFusedFsdp::Options options{/*workspace_bytes=*/int64_t{1} << 30,
+                                   /*max_slots=*/16};
+    options.late_backward_gathers = late;
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         RunHloPass(MoriFusedFsdp(options), module.get()));
+    EXPECT_TRUE(changed);
+    const HloInstruction* loop = Loop(*module);
+    ASSERT_NE(loop, nullptr);
+    const HloComputation* body = loop->while_body();
+    std::vector<HloInstruction*> dgrads = FusedOps(body, "matmul_gathered_t");
+    std::vector<HloInstruction*> starts = FusedOps(body, "gather_start");
+    std::vector<HloInstruction*> dones = FusedOps(body, "rs_done");
+    ASSERT_EQ(dgrads.size(), 2);
+    ASSERT_EQ(starts.size(), 2);
+    ASSERT_EQ(dones.size(), 2);
+    // A site's (next-layer) gather follows its own data gradient, and its
+    // reduce-scatter's done follows that data gradient too.
+    auto site_of = [&](const HloInstruction* instr) {
+      for (int s = 0; s < 2; ++s) {
+        if (absl::c_linear_search(instr->control_predecessors(), dgrads[s])) {
+          return s;
+        }
+      }
+      return -1;
+    };
+    // The data gradients in the layer's order: b's consumes a's result.
+    if (dgrads[1]->operand_count() > 0 &&
+        absl::c_linear_search(dgrads[0]->operands(), dgrads[1])) {
+      std::swap(dgrads[0], dgrads[1]);
+    }
+    HloInstruction* start[2] = {nullptr, nullptr};
+    HloInstruction* done[2] = {nullptr, nullptr};
+    for (HloInstruction* s : starts) {
+      int site = site_of(s);
+      ASSERT_GE(site, 0);
+      start[site] = s;
+    }
+    for (HloInstruction* d : dones) {
+      int site = site_of(d);
+      ASSERT_GE(site, 0);
+      done[site] = d;
+    }
+    // The first site's gather starts before the next site's data gradient.
+    EXPECT_THAT(dgrads[1]->control_predecessors(), Contains(start[0])) << late;
+    EXPECT_THAT(start[0]->control_predecessors(), Not(Contains(done[0])))
+        << late;
+    // The last site's waits for its reduce-scatter only when it is late.
+    if (late == 1) {
+      EXPECT_THAT(start[1]->control_predecessors(), Contains(done[1]));
+    } else {
+      EXPECT_THAT(start[1]->control_predecessors(), Not(Contains(done[1])));
+    }
   }
 }
 

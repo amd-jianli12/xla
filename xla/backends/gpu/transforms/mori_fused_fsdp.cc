@@ -556,10 +556,22 @@ absl::StatusOr<bool> MoriFusedFsdp::RunImpl(
     if (sites.rotated) {
       // Each start (the next iteration's) once its consumer has read the
       // region, and before the next site's consumer: the copy engines move the
-      // gathers in the consumers' order, a layer ahead.
+      // gathers in the consumers' order, a layer ahead. In a backward loop the
+      // last sites' gathers, whose consumers come late in the next layer,
+      // start after their own sites' reduce-scatters finish instead: the
+      // bands, which this layer waits for, go first on the copy engines.
       for (size_t i = 0; i < gathers.size(); ++i) {
         ABSL_RETURN_IF_ERROR(Order(comp, gathers[i].second, gathers[i].first));
-        if (i + 1 < gathers.size()) {
+        HloInstruction* done = nullptr;
+        if (sites.data_gradients &&
+            i + options_.late_backward_gathers >= gathers.size()) {
+          for (auto [rs_start, dgrad, rs_done] : sites.reduce_scatters) {
+            if (dgrad == gathers[i].second) done = rs_done;
+          }
+        }
+        if (done != nullptr) {
+          ABSL_RETURN_IF_ERROR(Order(comp, done, gathers[i].first));
+        } else if (i + 1 < gathers.size()) {
           ABSL_RETURN_IF_ERROR(
               Order(comp, gathers[i].first, gathers[i + 1].second));
         }

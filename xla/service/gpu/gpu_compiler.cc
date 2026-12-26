@@ -2012,7 +2012,9 @@ absl::Status GpuCompiler::OptimizeHloModule(
         debug_options.xla_gpu_experimental_mori_fused_rotate_forward_loops(),
         /*rotate_backward_below=*/
         debug_options
-            .xla_gpu_experimental_mori_fused_rotate_backward_below_tokens()};
+            .xla_gpu_experimental_mori_fused_rotate_backward_below_tokens(),
+        /*late_backward_gathers=*/
+        debug_options.xla_gpu_experimental_mori_fused_late_backward_gathers()};
     HloPassPipeline pipeline("mori-fused-fsdp", compilation_stats);
     pipeline.AddPass<MoriFusedFsdp>(options);
     pipeline.AddPass<HloDCE>();

@@ -2038,7 +2038,12 @@ message DebugOptions {
   optional bool xla_gpu_experimental_split_column_reductions_for_parallelism =
       574;
 
-  // Next id: 575
+  // In a backward loop whose MORI gathers start a layer ahead, the next layer's
+  // gathers of this many last sites start after their own weight gradients'
+  // reduce-scatters finish (0: none).
+  optional int64 xla_gpu_experimental_mori_fused_late_backward_gathers = 575;
+
+  // Next id: 576
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

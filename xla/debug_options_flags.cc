@@ -450,6 +450,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_mori_fused_unroll_loops(false);
   opts.set_xla_gpu_experimental_mori_fused_unroll_below_tokens(4096);
   opts.set_xla_gpu_experimental_mori_fused_small_collectives_off(true);
+  opts.set_xla_gpu_experimental_mori_fused_late_backward_gathers(2);
   opts.set_xla_gpu_experimental_sink_slices_past_optimization_barriers(true);
   opts.set_xla_gpu_experimental_split_column_reductions_for_parallelism(true);
   opts.set_xla_gpu_filter_kernels_spilling_registers_on_autotuning(true);
@@ -4166,6 +4167,15 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
       "In programs whose loops keep their unrolling with MORI's fused "
       "operators, start XLA's small collectives after every MORI call they "
       "are not ordered with."));
+  flag_list->push_back(tsl::Flag(
+      "xla_gpu_experimental_mori_fused_late_backward_gathers",
+      int64_setter_for(
+          &DebugOptions::
+              set_xla_gpu_experimental_mori_fused_late_backward_gathers),
+      debug_options->xla_gpu_experimental_mori_fused_late_backward_gathers(),
+      "In a backward loop whose MORI gathers start a layer ahead, start the "
+      "next layer's gathers of this many last sites after their own weight "
+      "gradients' reduce-scatters finish (0: none)."));
   flag_list->push_back(tsl::Flag(
       "xla_gpu_experimental_sink_slices_past_optimization_barriers",
       bool_setter_for(

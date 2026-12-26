@@ -50,6 +50,11 @@ class MoriFusedFsdp : public HloModulePass {
     // A backward loop's gathers a layer ahead below this many tokens per GPU
     // (the gathered GEMMs' M; 0: never).
     int64_t rotate_backward_below = 4096;
+    // In a rotated backward loop, the next layer's gathers of this many last
+    // sites (whose data gradients come last in a layer) start after their own
+    // weight gradients' reduce-scatters finish, not before the next site's
+    // data gradient.
+    int64_t late_backward_gathers = 2;
   };
 
   explicit MoriFusedFsdp(Options options) : options_(options) {}
