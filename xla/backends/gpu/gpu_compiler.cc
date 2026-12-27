@@ -151,6 +151,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/layout_normalization.h"
 #include "xla/backends/gpu/hlo/transforms/matmul_ptable_stats_collection.h"
 #include "xla/backends/gpu/hlo/transforms/move_copy_to_users.h"
+#include "xla/backends/gpu/hlo/transforms/optimization_barrier_slice_sinker.h"
 #include "xla/backends/gpu/hlo/transforms/pdl_launch_annotation.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_all_to_all_canonicalizer.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_all_to_all_decomposer.h"
@@ -1948,6 +1949,18 @@ absl::Status GpuCompiler::OptimizeHloModule(
   // Dump the HLO module after SPMD partitioning. There should be no more Python
   // callbacks at this point.
   DumpHloModuleIfEnabled(*hlo_module, "after_spmd_partitioner");
+
+  // Before fusion and dynamic-slice fusion, which then read the slices in
+  // place.
+  if (hlo_module->config()
+          .debug_options()
+          .xla_gpu_experimental_sink_slices_past_optimization_barriers()) {
+    HloPassPipeline pipeline("optimization-barrier-slice-sinker",
+                             compilation_stats);
+    pipeline.AddPass<OptimizationBarrierSliceSinker>();
+    pipeline.AddPass<HloDCE>();
+    ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
+  }
 
   ABSL_RETURN_IF_ERROR(RunOptimizationPasses(
       *this, hlo_module, gpu_topology.gpu_target_config(),

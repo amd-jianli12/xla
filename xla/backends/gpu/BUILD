@@ -149,6 +149,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms:layout_normalization",
         "//xla/backends/gpu/hlo/transforms:matmul_ptable_stats_collection",
         "//xla/backends/gpu/hlo/transforms:move_copy_to_users",
+        "//xla/backends/gpu/hlo/transforms:optimization_barrier_slice_sinker",
         "//xla/backends/gpu/hlo/transforms:pdl_launch_annotation",
         "//xla/backends/gpu/hlo/transforms:ragged_all_to_all_canonicalizer",
         "//xla/backends/gpu/hlo/transforms:ragged_all_to_all_decomposer",

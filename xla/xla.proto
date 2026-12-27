@@ -2267,7 +2267,13 @@ message DebugOptions {
   // updated in place, or an operand of a custom call, dot or convolution).
   optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
 
-  // Next id: 605
+  // If true, slices of a computation's parameters that pass through an
+  // optimization barrier (a rematerialized scan's residuals) are taken at the
+  // barrier's users, so they need not be copied before it.
+  optional bool xla_gpu_experimental_sink_slices_past_optimization_barriers =
+      605;
+
+  // Next id: 606
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
